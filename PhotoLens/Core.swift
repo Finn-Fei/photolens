@@ -1,0 +1,461 @@
+import Cocoa
+import ImageIO
+import CoreImage
+
+// MARK: - 图片基础能力（无 UI 依赖，可单测）
+
+enum PhotoCore {
+    /// CIContext 初始化很贵（会拉起 GPU），全局复用一次
+    private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+
+    static let imageExtensions: Set<String> = [
+        "jpg", "jpeg", "jpe", "jfif", "png", "heic", "heif", "tif", "tiff",
+        "gif", "bmp", "webp", "avif", "ico"
+    ]
+
+    static func isImageURL(_ url: URL) -> Bool {
+        imageExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    /// 递归收集文件夹内的图片，可指定排序规则
+    static func collectImages(in folder: URL, sort: PhotoSort = .nameAscending) -> [URL] {
+        var result: [URL] = []
+        guard let en = FileManager.default.enumerator(
+            at: folder,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles, .skipsPackageDescendants]
+        ) else { return [] }
+        for case let url as URL in en where isImageURL(url) {
+            result.append(url)
+        }
+        return sort.applied(to: result)
+    }
+
+    static func sortedImageFiles(_ files: [URL], sort: PhotoSort) -> [URL] {
+        sort.applied(to: files.filter { isImageURL($0) })
+    }
+
+    static func sortedByName(_ urls: [URL]) -> [URL] {
+        urls.sorted {
+            $0.lastPathComponent.compare(
+                $1.lastPathComponent,
+                options: [.numeric, .caseInsensitive, .diacriticInsensitive]
+            ) == .orderedAscending
+        }
+    }
+
+    /// 列表排序规则；同值时按文件名做稳定兜底，避免每次打开顺序抖动
+    enum PhotoSort: String, CaseIterable {
+        case nameAscending
+        case nameDescending
+        case dateNewest
+        case dateOldest
+        case sizeLarge
+        case sizeSmall
+
+        var title: String {
+            switch self {
+            case .nameAscending: return "名称 A → Z"
+            case .nameDescending: return "名称 Z → A"
+            case .dateNewest: return "修改时间 新 → 旧"
+            case .dateOldest: return "修改时间 旧 → 新"
+            case .sizeLarge: return "文件大小 大 → 小"
+            case .sizeSmall: return "文件大小 小 → 大"
+            }
+        }
+
+        func applied(to urls: [URL]) -> [URL] {
+            switch self {
+            case .nameAscending:
+                return PhotoCore.sortedByName(urls)
+            case .nameDescending:
+                return Array(PhotoCore.sortedByName(urls).reversed())
+            case .dateNewest:
+                return urls.sorted { lhs, rhs in
+                    let left = modificationDate(lhs), right = modificationDate(rhs)
+                    return left == right ? nameLess(lhs, rhs) : left > right
+                }
+            case .dateOldest:
+                return urls.sorted { lhs, rhs in
+                    let left = modificationDate(lhs), right = modificationDate(rhs)
+                    return left == right ? nameLess(lhs, rhs) : left < right
+                }
+            case .sizeLarge:
+                return urls.sorted { lhs, rhs in
+                    let left = fileSize(lhs), right = fileSize(rhs)
+                    return left == right ? nameLess(lhs, rhs) : left > right
+                }
+            case .sizeSmall:
+                return urls.sorted { lhs, rhs in
+                    let left = fileSize(lhs), right = fileSize(rhs)
+                    return left == right ? nameLess(lhs, rhs) : left < right
+                }
+            }
+        }
+
+        private func nameLess(_ lhs: URL, _ rhs: URL) -> Bool {
+            lhs.lastPathComponent.compare(rhs.lastPathComponent,
+                                          options: [.numeric, .caseInsensitive,
+                                                    .diacriticInsensitive]) == .orderedAscending
+        }
+
+        private func modificationDate(_ url: URL) -> Date {
+            (try? url.resourceValues(forKeys: [.contentModificationDateKey])
+                .contentModificationDate) ?? .distantPast
+        }
+
+        private func fileSize(_ url: URL) -> Int {
+            (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        }
+    }
+
+    /// 加载图片并按 EXIF 方向摆正；size 归一化为「1 点 = 1/backingScale 像素」，并附带画质评分
+    static func loadDisplayImage(_ url: URL, backingScale: CGFloat) -> LoadedImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let raw = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+
+        var cg = raw
+        if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+           let orientation = props[kCGImagePropertyOrientation] as? Int32,
+           orientation != 1 {
+            let oriented = CIImage(cgImage: raw).oriented(forExifOrientation: orientation)
+            if let fixed = ciContext.createCGImage(oriented, from: oriented.extent) {
+                cg = fixed
+            }
+        }
+
+        let size = NSSize(width: CGFloat(cg.width) / backingScale,
+                          height: CGFloat(cg.height) / backingScale)
+        return LoadedImage(image: NSImage(cgImage: cg, size: size),
+                           cg: cg,
+                           url: url,
+                           scale: backingScale,
+                           quality: assessQuality(cg))
+    }
+
+    static func thumbnailImage(for url: URL, maxPixel: CGFloat) -> NSImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+    }
+
+    static func rotateCGImage(_ cg: CGImage, clockwise: Bool) -> CGImage? {
+        let width = cg.width
+        let height = cg.height
+        guard let ctx = CGContext(
+            data: nil, width: height, height: width,
+            bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.translateBy(x: CGFloat(height) / 2, y: CGFloat(width) / 2)
+        ctx.rotate(by: (clockwise ? -1.0 : 1.0) * CGFloat.pi / 2)
+        ctx.draw(cg, in: CGRect(x: -CGFloat(width) / 2, y: -CGFloat(height) / 2,
+                                width: CGFloat(width), height: CGFloat(height)))
+        return ctx.makeImage()
+    }
+
+    static func fileSizeText(_ url: URL) -> String {
+        guard let bytes = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize else { return "" }
+        let formatter = ByteCountFormatter()
+        formatter.allowedUnits = [.useKB, .useMB]
+        formatter.countStyle = .file
+        return formatter.string(fromByteCount: Int64(bytes))
+    }
+
+    static func metadataLines(for url: URL, pixelSize: CGSize) -> [String] {
+        var lines: [String] = []
+        lines.append("\(Int(pixelSize.width)) × \(Int(pixelSize.height)) 像素")
+        let size = fileSizeText(url)
+        if !size.isEmpty { lines.append("文件 \(size) · \(url.pathExtension.uppercased())") }
+
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        else { return lines }
+
+        if let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
+            var camera = ""
+            if let make = tiff[kCGImagePropertyTIFFMake] as? String { camera = make }
+            if let model = tiff[kCGImagePropertyTIFFModel] as? String { camera += " " + model }
+            let trimmed = camera.trimmingCharacters(in: .whitespaces)
+            if !trimmed.isEmpty { lines.append("机身 " + trimmed) }
+        }
+        if let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] {
+            var shooting: [String] = []
+            if let exposure = exif[kCGImagePropertyExifExposureTime] as? Double {
+                shooting.append(exposure < 1 ? "1/\(Int(round(1 / exposure)))s"
+                                             : String(format: "%.1fs", exposure))
+            }
+            if let fnum = exif[kCGImagePropertyExifFNumber] as? Double {
+                shooting.append("f/" + String(format: "%.1f", fnum))
+            }
+            if let iso = (exif[kCGImagePropertyExifISOSpeedRatings] as? [Int])?.first {
+                shooting.append("ISO \(iso)")
+            }
+            if let focal = exif[kCGImagePropertyExifFocalLength] as? Double {
+                shooting.append(String(format: "%.0fmm", focal))
+            }
+            if !shooting.isEmpty { lines.append(shooting.joined(separator: " · ")) }
+            if let date = exif[kCGImagePropertyExifDateTimeOriginal] as? String {
+                lines.append(date)
+            }
+        }
+        if let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey])
+            .contentModificationDate {
+            let fmt = DateFormatter()
+            fmt.dateFormat = "yyyy-MM-dd HH:mm"
+            lines.append("修改于 " + fmt.string(from: modified))
+        }
+        lines.append("路径 " + (url.path as NSString).abbreviatingWithTildeInPath)
+        return lines
+    }
+}
+
+// MARK: - 加载结果与画质评分
+
+struct LoadedImage {
+    let image: NSImage
+    let cg: CGImage
+    let url: URL
+    let scale: CGFloat
+    let quality: QualityReport
+
+    var byteCost: Int { cg.width * cg.height * 4 }
+}
+
+struct QualityReport {
+    struct Item {
+        let name: String
+        let score: Double
+    }
+    let score: Double
+    let items: [Item]
+
+    /// 信息面板里的两行摘要
+    var lines: [String] {
+        let total = String(format: "画质评分 %.1f / 10（按规则计算）", score)
+        let parts = items.map { "\($0.name) \(String(format: "%.1f", $0.score))" }
+        return [total, "  " + parts.joined(separator: " · ")]
+    }
+}
+
+enum SaveFormat {
+    case jpeg
+    case png
+
+    var uttype: String { self == .jpeg ? "public.jpeg" : "public.png" }
+    var fileExtension: String { self == .jpeg ? "jpg" : "png" }
+}
+
+extension PhotoCore {
+    /// 把图片另存为 JPEG / PNG；返回是否写成功
+    @discardableResult
+    static func save(_ cg: CGImage, to url: URL, format: SaveFormat, quality: CGFloat = 0.92) -> Bool {
+        guard let destination = CGImageDestinationCreateWithURL(
+            url as CFURL, format.uttype as CFString, 1, nil) else { return false }
+        var properties: [CFString: Any] = [:]
+        if format == .jpeg {
+            properties[kCGImageDestinationLossyCompressionQuality] = quality
+        }
+        CGImageDestinationAddImage(destination, cg, properties as CFDictionary)
+        return CGImageDestinationFinalize(destination)
+    }
+
+    /// 规则型画质评分：分辨率 / 锐度 / 曝光 / 对比 / 色彩，全部由像素统计得出
+    static func assessQuality(_ cg: CGImage) -> QualityReport {
+        let minSide = min(cg.width, cg.height)
+        let resolutionScore = min(10.0, Double(minSide) / 1600.0 * 10.0)
+
+        var contrastScore = 5.0
+        var exposureScore = 5.0
+        var sharpnessScore = 5.0
+        var colorScore = 5.0
+
+        if let stats = pixelStatistics(cg) {
+            let std = stats.std
+            // 夜景图整体偏暗是正常表现，用「高光溢出 / 暗部死黑」而不是平均亮度来判曝光
+            exposureScore = max(0, min(10,
+                10 - max(0, stats.clippedHigh - 0.005) * 120
+                   - max(0, stats.clippedLow - 0.08) * 40))
+            contrastScore = max(0, min(10, 10 - abs(std - 50) / 6))
+            sharpnessScore = max(0, min(10, stats.laplacianVariance / 1000 * 10))
+            colorScore = max(0, min(10, 10 - abs(stats.saturation - 0.30) / 0.08))
+        }
+
+        let total = 0.30 * sharpnessScore + 0.20 * exposureScore + 0.20 * contrastScore
+            + 0.18 * resolutionScore + 0.12 * colorScore
+        let items: [QualityReport.Item] = [
+            .init(name: "分辨率", score: resolutionScore),
+            .init(name: "锐度", score: sharpnessScore),
+            .init(name: "曝光", score: exposureScore),
+            .init(name: "对比", score: contrastScore),
+            .init(name: "色彩", score: colorScore)
+        ]
+        return QualityReport(score: total, items: items)
+    }
+
+    private struct PixelStats {
+        let std: Double
+        let clippedHigh: Double
+        let clippedLow: Double
+        let laplacianVariance: Double
+        let saturation: Double
+    }
+
+    /// 缩到最长边 320px 后统计亮度/对比/锐度/饱和度，避免在大图上做全量计算
+    private static func pixelStatistics(_ cg: CGImage) -> PixelStats? {
+        let maxSide = 320.0
+        let ratio = min(1.0, maxSide / Double(max(cg.width, cg.height)))
+        let width = max(16, Int(Double(cg.width) * ratio))
+        let height = max(16, Int(Double(cg.height) * ratio))
+        guard let ctx = CGContext(data: nil, width: width, height: height,
+                                  bitsPerComponent: 8, bytesPerRow: width * 4,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let buffer = ctx.data else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let pixels = buffer.assumingMemoryBound(to: UInt8.self)
+
+        var luminance = [Double](repeating: 0, count: width * height)
+        var saturationSum = 0.0
+        var clipped = 0
+        var crushed = 0
+        for y in 0..<height {
+            for x in 0..<width {
+                let offset = ((y * width) + x) * 4
+                let r = Double(pixels[offset])
+                let g = Double(pixels[offset + 1])
+                let b = Double(pixels[offset + 2])
+                let luma = 0.299 * r + 0.587 * g + 0.114 * b
+                luminance[y * width + x] = luma
+                let maxChannel = max(r, g, b)
+                let minChannel = min(r, g, b)
+                if maxChannel > 10 { saturationSum += (maxChannel - minChannel) / maxChannel }
+                if luma > 250 { clipped += 1 }
+                if luma < 8 { crushed += 1 }
+            }
+        }
+
+        let mean = luminance.reduce(0, +) / Double(luminance.count)
+        var variance = 0.0
+        for value in luminance { variance += (value - mean) * (value - mean) }
+        variance /= Double(luminance.count)
+
+        var laplacianSum = 0.0
+        var laplacianSquareSum = 0.0
+        var laplacianCount = 0.0
+        if width > 2, height > 2 {
+            for y in 1..<(height - 1) {
+                for x in 1..<(width - 1) {
+                    let index = y * width + x
+                    let value = 4 * luminance[index]
+                        - luminance[index - 1] - luminance[index + 1]
+                        - luminance[index - width] - luminance[index + width]
+                    laplacianSum += value
+                    laplacianSquareSum += value * value
+                    laplacianCount += 1
+                }
+            }
+        }
+        let laplacianMean = laplacianCount > 0 ? laplacianSum / laplacianCount : 0
+        let laplacianVariance = laplacianCount > 0
+            ? laplacianSquareSum / laplacianCount - laplacianMean * laplacianMean : 0
+
+        return PixelStats(std: sqrt(max(0, variance)),
+                          clippedHigh: Double(clipped) / Double(luminance.count),
+                          clippedLow: Double(crushed) / Double(luminance.count),
+                          laplacianVariance: laplacianVariance,
+                          saturation: saturationSum / Double(luminance.count))
+    }
+}
+
+// MARK: - 视图变换（缩放 / 平移的纯数学模型，可单测）
+
+struct ViewTransform {
+    static let minScale: CGFloat = 0.02
+    static let maxScale: CGFloat = 20
+    /// 适配窗口时四周留白
+    static let fitPadding: CGFloat = 24
+
+    var viewSize: CGSize = .zero
+    var imageSize: CGSize = .zero
+    private(set) var scale: CGFloat = 1
+    private(set) var offset: CGPoint = .zero
+
+    init(viewSize: CGSize = .zero, imageSize: CGSize = .zero) {
+        self.viewSize = viewSize
+        self.imageSize = imageSize
+    }
+
+    /// 适合窗口的缩放比（图片比窗口小时不超过 1，避免糊化放大）
+    var fitScale: CGFloat {
+        guard imageSize.width > 0, imageSize.height > 0,
+              viewSize.width > 2, viewSize.height > 2 else { return 1 }
+        let available = CGSize(width: max(1, viewSize.width - Self.fitPadding * 2),
+                               height: max(1, viewSize.height - Self.fitPadding * 2))
+        let scale = min(available.width / imageSize.width, available.height / imageSize.height)
+        return min(scale, 1)
+    }
+
+    mutating func fit() {
+        scale = max(Self.minScale, fitScale)
+        offset = .zero
+    }
+
+    mutating func setScale(_ newScale: CGFloat, resetOffset: Bool) {
+        scale = min(max(newScale, Self.minScale), Self.maxScale)
+        if resetOffset { offset = .zero }
+        clamp()
+    }
+
+    /// 以视图中某个点为中心缩放：缩放前后该点下方的图像位置保持不动
+    mutating func zoom(to newScale: CGFloat, anchor: CGPoint) {
+        let target = min(max(newScale, Self.minScale), Self.maxScale)
+        guard target != scale, scale > 0 else { return }
+        let rel = CGPoint(x: anchor.x - viewSize.width / 2, y: anchor.y - viewSize.height / 2)
+        let imagePoint = CGPoint(x: (rel.x - offset.x) / scale, y: (rel.y - offset.y) / scale)
+        scale = target
+        offset = CGPoint(x: rel.x - imagePoint.x * scale, y: rel.y - imagePoint.y * scale)
+        clamp()
+    }
+
+    mutating func zoom(by factor: CGFloat, anchor: CGPoint) {
+        zoom(to: scale * factor, anchor: anchor)
+    }
+
+    /// 拖动平移：位移累加，而不是每次从起点重置
+    mutating func pan(dx: CGFloat, dy: CGFloat) {
+        offset.x += dx
+        offset.y += dy
+        clamp()
+    }
+
+    mutating func clamp() {
+        guard imageSize.width > 0, imageSize.height > 0 else { offset = .zero; return }
+        let width = imageSize.width * scale
+        let height = imageSize.height * scale
+        let limitX = max(0, (width - viewSize.width) / 2)
+        let limitY = max(0, (height - viewSize.height) / 2)
+        offset.x = min(max(offset.x, -limitX), limitX)
+        offset.y = min(max(offset.y, -limitY), limitY)
+    }
+
+    /// 图像在视图坐标系中的绘制矩形
+    var imageRect: CGRect {
+        let width = imageSize.width * scale
+        let height = imageSize.height * scale
+        return CGRect(x: viewSize.width / 2 - width / 2 + offset.x,
+                      y: viewSize.height / 2 - height / 2 + offset.y,
+                      width: width, height: height)
+    }
+}

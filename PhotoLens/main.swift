@@ -1,0 +1,1602 @@
+import Cocoa
+import UniformTypeIdentifiers
+
+// MARK: - 已解码图片缓存（供邻图预取复用）
+
+final class ImageCache {
+    private final class Box {
+        let value: LoadedImage
+        init(_ value: LoadedImage) { self.value = value }
+    }
+
+    private let cache = NSCache<NSString, Box>()
+
+    init() {
+        cache.countLimit = 3
+        cache.totalCostLimit = 240 * 1024 * 1024
+    }
+
+    private func key(_ url: URL, _ scale: CGFloat) -> NSString {
+        "\(url.path)|\(Int(scale * 100))" as NSString
+    }
+
+    func image(for url: URL, scale: CGFloat) -> LoadedImage? {
+        cache.object(forKey: key(url, scale))?.value
+    }
+
+    func store(_ loaded: LoadedImage) {
+        cache.setObject(Box(loaded), forKey: key(loaded.url, loaded.scale), cost: loaded.byteCost)
+    }
+}
+
+// MARK: - 缩略图缓存（异步生成 + 有上限，避免大目录吃内存）
+
+final class ThumbnailStore {
+    private let cache = NSCache<NSURL, NSImage>()
+    private var pending = Set<URL>()
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "com.photolens.thumbnails",
+                                      qos: .utility,
+                                      attributes: .concurrent)
+
+    init() {
+        // 缩略图只是列表预览：120pt 宽的卡片用 220px 已足够，超出即淘汰
+        cache.countLimit = 300
+        cache.totalCostLimit = 48 * 1024 * 1024
+    }
+
+    /// 命中则同步返回；未命中返回 nil，并在后台生成完成后回调
+    @discardableResult
+    func image(for url: URL, onReady: @escaping () -> Void) -> NSImage? {
+        let key = url as NSURL
+        if let hit = cache.object(forKey: key) { return hit }
+
+        lock.lock()
+        let shouldStart = pending.insert(url).inserted
+        lock.unlock()
+        guard shouldStart else { return nil }
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            let thumb = PhotoCore.thumbnailImage(for: url, maxPixel: 220)
+            if let thumb {
+                self.cache.setObject(thumb,
+                                     forKey: key,
+                                     cost: Int(thumb.size.width * thumb.size.height) * 4)
+            }
+            self.lock.lock()
+            self.pending.remove(url)
+            self.lock.unlock()
+            DispatchQueue.main.async { onReady() }
+        }
+        return nil
+    }
+
+    /// 预先在后台生成前若干张，滚动时不必等
+    func prefetch(_ urls: ArraySlice<URL>) {
+        for url in urls { image(for: url, onReady: {}) }
+    }
+}
+
+// MARK: - 玻璃箭头
+
+final class GlassArrowButton: NSVisualEffectView {
+    var onTap: (() -> Void)?
+    var isActive = true { didSet { isHidden = !isActive } }
+
+    private let iconView = NSImageView()
+    private var trackingAreaRef: NSTrackingArea?
+
+    init(symbolName: String) {
+        super.init(frame: NSRect(x: 0, y: 0, width: 36, height: 36))
+        material = .hudWindow
+        blendingMode = .withinWindow
+        state = .active
+        wantsLayer = true
+        layer?.cornerRadius = 18
+        layer?.masksToBounds = true
+        layer?.backgroundColor = NSColor(calibratedWhite: 0.05, alpha: 0.34).cgColor
+        layer?.borderWidth = 1
+        layer?.borderColor = NSColor(calibratedWhite: 1, alpha: 0.16).cgColor
+
+        let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+        iconView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+            .withSymbolConfiguration(config)
+        iconView.contentTintColor = NSColor(calibratedWhite: 0.96, alpha: 0.92)
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.frame = bounds.insetBy(dx: 10, dy: 10)
+        iconView.autoresizingMask = [.width, .height]
+        addSubview(iconView)
+    }
+
+    required init?(coder: NSCoder) { fatalError("不支持 Storyboard") }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingAreaRef { removeTrackingArea(trackingAreaRef) }
+        let area = NSTrackingArea(rect: bounds,
+                                  options: [.mouseEnteredAndExited, .activeInKeyWindow],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        layer?.backgroundColor = NSColor(calibratedWhite: 0.05, alpha: 0.52).cgColor
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        layer?.backgroundColor = NSColor(calibratedWhite: 0.05, alpha: 0.34).cgColor
+    }
+
+    // 吃掉按下事件，避免落到画布上触发拖拽
+    override func mouseDown(with event: NSEvent) {}
+
+    override func mouseUp(with event: NSEvent) {
+        guard bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
+        onTap?()
+    }
+}
+
+// MARK: - 左侧胶片栏
+
+protocol FilmstripDelegate: AnyObject {
+    func filmstrip(_ strip: FilmstripView, didSelect index: Int)
+}
+
+final class FilmstripView: NSView, NSDraggingSource {
+    weak var delegate: FilmstripDelegate?
+    var urls: [URL] = [] {
+        didSet {
+            needsDisplay = true
+            store.prefetch(urls.prefix(24))
+        }
+    }
+    var selectedIndex: Int = -1 { didSet { needsDisplay = true } }
+
+    private let store = ThumbnailStore()
+    private let inset: CGFloat = 10
+    private let itemHeight: CGFloat = 92
+    private let spacing: CGFloat = 10
+    /// 按下时只记位置，拖动超过阈值才开始拖并取消选中
+    private var pressIndex = -1
+    private var pressPoint: NSPoint = .zero
+    private let dragThreshold: CGFloat = 4
+    private var draggingSession: NSDraggingSession?
+
+    override var isFlipped: Bool { true }
+
+    func requiredHeight() -> CGFloat {
+        guard !urls.isEmpty else { return 0 }
+        return inset * 2 + CGFloat(urls.count) * (itemHeight + spacing) - spacing
+    }
+
+    func itemRect(at index: Int) -> NSRect {
+        NSRect(x: inset, y: inset + CGFloat(index) * (itemHeight + spacing),
+               width: bounds.width - inset * 2, height: itemHeight)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor(calibratedWhite: 0.075, alpha: 1).setFill()
+        dirtyRect.fill()
+
+        for index in urls.indices {
+            let rect = itemRect(at: index)
+            if !rect.intersects(dirtyRect) { continue }
+
+            let isSelected = index == selectedIndex
+            let card = rect.insetBy(dx: 0, dy: 0.5)
+            let path = NSBezierPath(roundedRect: card, xRadius: 8, yRadius: 8)
+            (isSelected ? NSColor(calibratedRed: 0.31, green: 0.55, blue: 0.98, alpha: 0.20)
+                        : NSColor(calibratedWhite: 0.13, alpha: 1)).setFill()
+            path.fill()
+
+            let thumb = store.image(for: urls[index]) { [weak self] in
+                self?.needsDisplay = true
+            }
+            if let thumb {
+                let box = card.insetBy(dx: 4, dy: 4)
+                let target = aspectFit(of: thumb.size, in: box)
+                thumb.draw(in: target, from: .zero, operation: .sourceOver,
+                           fraction: 1, respectFlipped: true, hints: [
+                            .interpolation: NSImageInterpolation.high.rawValue
+                           ])
+            }
+
+            if isSelected {
+                NSColor(calibratedRed: 0.36, green: 0.60, blue: 1.0, alpha: 1).setStroke()
+                let border = NSBezierPath(roundedRect: card.insetBy(dx: 2, dy: 2.5),
+                                          xRadius: 7, yRadius: 7)
+                border.lineWidth = 2
+                border.stroke()
+            }
+        }
+    }
+
+    private func aspectFit(of size: NSSize, in box: NSRect) -> NSRect {
+        guard size.width > 0, size.height > 0 else { return box }
+        let ratio = min(box.width / size.width, box.height / size.height)
+        let width = size.width * ratio
+        let height = size.height * ratio
+        return NSRect(x: box.midX - width / 2, y: box.midY - height / 2,
+                      width: width, height: height)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        let index = Int((point.y - inset) / (itemHeight + spacing))
+        guard urls.indices.contains(index) else {
+            pressIndex = -1
+            return
+        }
+        // 只记录按下位置，不立刻触发选中，给拖拽留下尝试空间
+        pressIndex = index
+        pressPoint = point
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard pressIndex >= 0, draggingSession == nil,
+              urls.indices.contains(pressIndex) else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        let dx = point.x - pressPoint.x, dy = point.y - pressPoint.y
+        let distance = hypot(dx, dy)
+        guard distance > dragThreshold else { return }
+
+        // 位移超过阈值：进入拖拽，且不触发选中
+        let url = urls[pressIndex]
+        let draggingImage = store.image(for: url, onReady: { [weak self] in
+            self?.needsDisplay = true
+        }) ?? placeholderDragImage()
+        let item = NSDraggingItem(pasteboardWriter: url as NSURL)
+        item.setDraggingFrame(itemRect(at: pressIndex), contents: draggingImage)
+        let session = beginDraggingSession(with: [item], event: event, source: self)
+        session.animatesToStartingPositionsOnCancelOrFail = true
+        draggingSession = session
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        // 没有进入拖拽会话，且按下了有效的条目：算点击
+        if draggingSession == nil, pressIndex >= 0,
+           urls.indices.contains(pressIndex) {
+            delegate?.filmstrip(self, didSelect: pressIndex)
+        }
+        pressIndex = -1
+        draggingSession = nil
+    }
+
+    /// 拖拽结束（系统调用，不管成功还是取消），清理会话状态
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint,
+                         operation: NSDragOperation) {
+        draggingSession = nil
+        // 拖拽已经发生过，后续即使收到 mouseUp 也不能再算点击
+        pressIndex = -1
+    }
+
+    /// 缩略图还没生成时也要能拖，否则首次拖出会静默失败
+    private func placeholderDragImage() -> NSImage {
+        let size = NSSize(width: 120, height: 78)
+        let image = NSImage(size: size)
+        image.lockFocus()
+        NSColor(calibratedWhite: 0.18, alpha: 1).setFill()
+        NSBezierPath(roundedRect: NSRect(origin: .zero, size: size), xRadius: 8, yRadius: 8).fill()
+        NSColor(calibratedWhite: 0.55, alpha: 1).setStroke()
+        let border = NSBezierPath(roundedRect: NSRect(origin: .zero, size: size).insetBy(dx: 1, dy: 1),
+                                  xRadius: 8, yRadius: 8)
+        border.lineWidth = 1
+        border.stroke()
+        image.unlockFocus()
+        return image
+    }
+
+    func scrollToVisible(index: Int) {
+        guard urls.indices.contains(index), let scroll = enclosingScrollView else { return }
+        scroll.contentView.scrollToVisible(itemRect(at: index))
+    }
+
+    func draggingSession(_ session: NSDraggingSession,
+                         sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        .copy
+    }
+}
+
+// MARK: - 画布
+
+final class CanvasView: NSView {
+    var onScaleChange: ((CGFloat) -> Void)?
+    var onDropFiles: (([URL]) -> Void)?
+    var onKeyEvent: ((NSEvent) -> Bool)?
+
+    private(set) var image: NSImage?
+    private(set) var cgImage: CGImage?
+    private(set) var isFitted = true
+
+    private var transform = ViewTransform()
+    private var isDragging = false
+    private var lastBackingScale: CGFloat = NSScreen.main?.backingScaleFactor ?? 2
+    private var loupeActive = false
+    private var mouseLocation: NSPoint = .zero
+    private var mouseTracking: NSTrackingArea?
+    private var dropHighlight = false
+    private var message = "把图片或文件夹拖到这里\n或者按 ⌘O 打开"
+
+    var scale: CGFloat { transform.scale }
+    var fitScale: CGFloat { transform.fitScale }
+
+    var onPrevious: (() -> Void)?
+    var onNext: (() -> Void)?
+    var onBackingScaleChanged: ((CGFloat) -> Void)?
+    var currentURL: URL?
+    var canGoPrevious = false { didSet { prevArrow.isActive = canGoPrevious } }
+    var canGoNext = false { didSet { nextArrow.isActive = canGoNext } }
+
+    private let prevArrow = GlassArrowButton(symbolName: "chevron.left")
+    private let nextArrow = GlassArrowButton(symbolName: "chevron.right")
+
+    override var acceptsFirstResponder: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        // 不注册这一行，系统不会把任何拖拽送到画布，拖放处理代码永远不会被调用
+        registerForDraggedTypes([.fileURL])
+        prevArrow.isActive = false
+        nextArrow.isActive = false
+        prevArrow.onTap = { [weak self] in self?.onPrevious?() }
+        nextArrow.onTap = { [weak self] in self?.onNext?() }
+        addSubview(prevArrow)
+        addSubview(nextArrow)
+    }
+
+    required init?(coder: NSCoder) { fatalError("不支持 Storyboard") }
+
+    func present(image newImage: NSImage, cg: CGImage?) {
+        image = newImage
+        cgImage = cg
+        transform.imageSize = newImage.size
+        fitToWindow()
+    }
+
+    func replaceImage(_ newImage: NSImage, cg: CGImage?) {
+        image = newImage
+        cgImage = cg
+        transform.imageSize = newImage.size
+        transform.clamp()
+        needsDisplay = true
+        onScaleChange?(transform.scale)
+    }
+
+    func showMessage(_ text: String) {
+        image = nil
+        cgImage = nil
+        message = text
+        canGoPrevious = false
+        canGoNext = false
+        needsDisplay = true
+    }
+
+    func fitToWindow() {
+        isFitted = true
+        transform.fit()
+        needsDisplay = true
+        onScaleChange?(transform.scale)
+    }
+
+    func setActualSize() {
+        isFitted = false
+        transform.setScale(1, resetOffset: true)
+        needsDisplay = true
+        onScaleChange?(transform.scale)
+    }
+
+    func zoom(by factor: CGFloat, around point: NSPoint? = nil) {
+        guard image != nil else { return }
+        isFitted = false
+        let anchor = point ?? NSPoint(x: bounds.midX, y: bounds.midY)
+        transform.zoom(by: factor, anchor: anchor)
+        needsDisplay = true
+        onScaleChange?(transform.scale)
+    }
+
+    // MARK: 绘制
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.setFillColor(NSColor(calibratedWhite: 0.055, alpha: 1).cgColor)
+        ctx.fill(bounds)
+
+        guard let image else {
+            drawMessage()
+            return
+        }
+        ctx.interpolationQuality = transform.scale >= 1 ? .high : .medium
+        image.draw(in: transform.imageRect, from: .zero, operation: .sourceOver, fraction: 1,
+                   respectFlipped: true,
+                   hints: [.interpolation: NSImageInterpolation.high.rawValue])
+
+        if loupeActive, bounds.contains(mouseLocation) {
+            drawLoupe(in: ctx, image: image)
+        }
+
+        if dropHighlight {
+            NSColor(calibratedRed: 0.36, green: 0.60, blue: 1.0, alpha: 0.95).setStroke()
+            let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 8, dy: 8),
+                                    xRadius: 10, yRadius: 10)
+            path.lineWidth = 2
+            path.stroke()
+        }
+    }
+
+    /// 按住 Z 时跟随鼠标的圆形放大镜：在指针处再放大 2 倍，便于看手指、鞋跟、眼神等细节
+    private func drawLoupe(in ctx: CGContext, image: NSImage) {
+        let radius: CGFloat = 88
+        let center = mouseLocation
+        let circle = CGRect(x: center.x - radius, y: center.y - radius,
+                            width: radius * 2, height: radius * 2)
+        let zoomScale = min(ViewTransform.maxScale, transform.scale * 2.0)
+        guard transform.scale > 0 else { return }
+
+        let imagePoint = CGPoint(
+            x: (center.x - bounds.midX - transform.offset.x) / transform.scale,
+            y: (center.y - bounds.midY - transform.offset.y) / transform.scale)
+        let offsetX = center.x - bounds.midX - imagePoint.x * zoomScale
+        let offsetY = center.y - bounds.midY - imagePoint.y * zoomScale
+        let width = image.size.width * zoomScale
+        let height = image.size.height * zoomScale
+        let drawRect = CGRect(x: bounds.midX - width / 2 + offsetX,
+                              y: bounds.midY - height / 2 + offsetY,
+                              width: width, height: height)
+
+        ctx.saveGState()
+        ctx.addEllipse(in: circle)
+        ctx.clip()
+        ctx.interpolationQuality = .high
+        image.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1,
+                   respectFlipped: true,
+                   hints: [.interpolation: NSImageInterpolation.high.rawValue])
+        ctx.restoreGState()
+
+        ctx.saveGState()
+        ctx.setStrokeColor(NSColor(calibratedWhite: 1, alpha: 0.55).cgColor)
+        ctx.setLineWidth(2)
+        ctx.strokeEllipse(in: circle.insetBy(dx: 1, dy: 1))
+        ctx.setStrokeColor(NSColor(calibratedWhite: 0, alpha: 0.5).cgColor)
+        ctx.setLineWidth(1)
+        ctx.strokeEllipse(in: circle.insetBy(dx: -1, dy: -1))
+        ctx.restoreGState()
+    }
+
+    private func drawMessage() {
+        let style = NSMutableParagraphStyle()
+        style.alignment = .center
+        style.lineSpacing = 6
+        let text = NSAttributedString(string: message, attributes: [
+            .font: NSFont.systemFont(ofSize: 13, weight: .regular),
+            .foregroundColor: NSColor(calibratedWhite: 0.52, alpha: 1),
+            .paragraphStyle: style
+        ])
+        let size = text.size()
+        text.draw(in: NSRect(x: bounds.midX - size.width / 2,
+                             y: bounds.midY - size.height / 2,
+                             width: size.width, height: size.height))
+    }
+
+    // MARK: 交互
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        window?.makeFirstResponder(self)
+    }
+
+    override func layout() {
+        super.layout()
+        transform.viewSize = bounds.size
+        if isFitted { transform.fit() } else { transform.clamp() }
+        onScaleChange?(transform.scale)
+        needsDisplay = true
+
+        let arrowSize: CGFloat = 36
+        prevArrow.frame = NSRect(x: 14, y: bounds.midY - arrowSize / 2,
+                                 width: arrowSize, height: arrowSize)
+        nextArrow.frame = NSRect(x: bounds.width - 14 - arrowSize,
+                                 y: bounds.midY - arrowSize / 2,
+                                 width: arrowSize, height: arrowSize)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        guard image != nil else { return }
+        if event.clickCount == 2 {
+            if isFitted { setActualSize() } else { fitToWindow() }
+            return
+        }
+        isDragging = true
+        NSCursor.closedHand.push()
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isDragging else { return }
+        // 累加每次事件的位移，否则每帧只走一两像素，看起来「拖不动」
+        transform.pan(dx: event.deltaX, dy: -event.deltaY)
+        needsDisplay = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard isDragging else { return }
+        isDragging = false
+        NSCursor.pop()
+        resetCursorRects()
+    }
+
+    /// 滚轮 / 触控板两指滑动：以指针为中心缩放
+    override func scrollWheel(with event: NSEvent) {
+        guard image != nil else { return }
+        let delta = event.scrollingDeltaY != 0 ? event.scrollingDeltaY : event.scrollingDeltaX
+        guard abs(delta) > 0.001 else { return }
+        let factor = event.hasPreciseScrollingDeltas
+            ? pow(1.0022, delta)
+            : pow(1.12, delta)
+        zoom(by: factor, around: convert(event.locationInWindow, from: nil))
+    }
+
+    override func magnify(with event: NSEvent) {
+        guard image != nil else { return }
+        zoom(by: 1 + event.magnification, around: convert(event.locationInWindow, from: nil))
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: image == nil ? .arrow : .openHand)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let mouseTracking { removeTrackingArea(mouseTracking) }
+        let area = NSTrackingArea(rect: bounds,
+                                  options: [.mouseMoved, .mouseEnteredAndExited,
+                                            .activeInKeyWindow, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        mouseTracking = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        mouseLocation = convert(event.locationInWindow, from: nil)
+        if loupeActive { needsDisplay = true }
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.modifierFlags.intersection([.command, .option, .control]).isEmpty,
+           event.charactersIgnoringModifiers?.lowercased() == "z" {
+            if !loupeActive {
+                loupeActive = true
+                needsDisplay = true
+            }
+            return
+        }
+        if onKeyEvent?(event) == true { return }
+        super.keyDown(with: event)
+    }
+
+    override func keyUp(with event: NSEvent) {
+        if event.charactersIgnoringModifiers?.lowercased() == "z", loupeActive {
+            loupeActive = false
+            needsDisplay = true
+            return
+        }
+        super.keyUp(with: event)
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard sender.draggingPasteboard.canReadObject(
+            forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) else { return [] }
+        if !dropHighlight {
+            dropHighlight = true
+            needsDisplay = true
+        }
+        return .copy
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        clearDropHighlight()
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        clearDropHighlight()
+    }
+
+    private func clearDropHighlight() {
+        guard dropHighlight else { return }
+        dropHighlight = false
+        needsDisplay = true
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard let items = sender.draggingPasteboard.readObjects(
+            forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+              !items.isEmpty else { return false }
+        onDropFiles?(items)
+        return true
+    }
+
+    // MARK: 右键菜单
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard image != nil else { return nil }
+        window?.makeFirstResponder(self)
+        return makeContextMenu()
+    }
+
+    func makeContextMenu() -> NSMenu? {
+        guard currentURL != nil else { return nil }
+        let menu = NSMenu()
+        let copyItem = NSMenuItem(title: "复制", action: #selector(copyImage), keyEquivalent: "")
+        copyItem.target = self
+        let copyPathItem = NSMenuItem(title: "复制文件路径",
+                                      action: #selector(copyFilePath), keyEquivalent: "")
+        copyPathItem.target = self
+        let revealItem = NSMenuItem(title: "打开文件所在位置",
+                                    action: #selector(revealInFinder), keyEquivalent: "")
+        revealItem.target = self
+        let copyFileItem = NSMenuItem(title: "在访达中复制文件",
+                                      action: #selector(copyFileToPasteboard),
+                                      keyEquivalent: "")
+        copyFileItem.target = self
+        let saveJpegItem = NSMenuItem(title: "另存为 JPEG…", action: #selector(saveAsJPEG),
+                                      keyEquivalent: "")
+        saveJpegItem.target = self
+        let savePngItem = NSMenuItem(title: "另存为 PNG…", action: #selector(saveAsPNG),
+                                     keyEquivalent: "")
+        savePngItem.target = self
+
+        menu.addItem(copyItem)
+        menu.addItem(copyPathItem)
+        menu.addItem(copyFileItem)
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(saveJpegItem)
+        menu.addItem(savePngItem)
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(revealItem)
+        return menu
+    }
+
+    @objc private func copyFileToPasteboard() {
+        guard let url = currentURL else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.writeObjects([url as NSURL])
+    }
+
+    @objc private func saveAsJPEG() { saveAs(format: .jpeg) }
+
+    @objc private func saveAsPNG() { saveAs(format: .png) }
+
+    private func saveAs(format: SaveFormat) {
+        guard cgImage != nil, let window, let url = currentURL else { return }
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.allowedContentTypes = [format == .jpeg ? UTType.jpeg : UTType.png]
+        let base = url.deletingPathExtension().lastPathComponent
+        panel.nameFieldStringValue = "\(base)（另存）.\(format.fileExtension)"
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let target = panel.url, let cg = self?.cgImage else { return }
+            DispatchQueue.global(qos: .utility).async {
+                PhotoCore.save(cg, to: target, format: format)
+            }
+        }
+    }
+
+    @objc private func copyImage() {
+        guard let image else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.writeObjects([image])
+    }
+
+    @objc private func copyFilePath() {
+        guard let url = currentURL else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(url.path, forType: .string)
+    }
+
+    @objc private func revealInFinder() {
+        guard let url = currentURL else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    // MARK: 屏幕缩放变化（跨屏拖动时重新按新倍率解码）
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        guard let scale = window?.backingScaleFactor, scale != lastBackingScale else { return }
+        lastBackingScale = scale
+        onBackingScaleChanged?(scale)
+    }
+}
+
+// MARK: - 主控制器
+
+final class ViewerController: NSViewController, FilmstripDelegate {
+
+    private let topBar = NSView()
+    private let bottomBar = NSView()
+    private let stripScroll = NSScrollView()
+    private let strip = FilmstripView()
+    private let canvas = CanvasView(frame: .zero)
+    private let compareCanvas = CanvasView(frame: .zero)
+    private let compareLabel = NSTextField(labelWithString: "")
+    private let comparePicker = NSPopUpButton(frame: .zero, pullsDown: false)
+    private lazy var compareToggle = makeButton("对比", action: #selector(toggleCompare))
+    private lazy var sortButton: NSButton = {
+        let symbol = NSImage(systemSymbolName: "arrow.up.arrow.down",
+                             accessibilityDescription: "排序") ?? NSImage()
+        let button = NSButton(image: symbol, target: self, action: #selector(showSortMenu(_:)))
+        button.bezelStyle = .texturedRounded
+        button.controlSize = .small
+        return button
+    }()
+    private let infoPanel = NSVisualEffectView()
+    private let infoText = NSTextView()
+
+    private let nameLabel = NSTextField(labelWithString: "没有打开图片")
+    private let indexLabel = NSTextField(labelWithString: "")
+    private let zoomLabel = NSTextField(labelWithString: "")
+    private static let defaultHint = "滚轮缩放 · 拖动平移 · 按住 Z 放大镜 · ← → 切换"
+    private let hintLabel = NSTextField(labelWithString: ViewerController.defaultHint)
+    private var hintResetWork: DispatchWorkItem?
+
+    private lazy var stripToggle = makeButton("列表", action: #selector(toggleFilmstrip))
+
+    private var urls: [URL] = []
+    private var currentIndex = -1
+    private var loadToken = UUID()
+    private let loadQueue = DispatchQueue(label: "com.photolens.load", qos: .userInitiated)
+    private let prefetchQueue = DispatchQueue(label: "com.photolens.prefetch",
+                                              qos: .utility, attributes: .concurrent)
+    private let imageCache = ImageCache()
+    private var backingScale: CGFloat = 2
+    private var stripVisible = true
+    private var compareOn = false
+    private var compareIndex = -1
+    private var compareToken = UUID()
+    private var currentSort: PhotoCore.PhotoSort =
+        PhotoCore.PhotoSort(rawValue: UserDefaults.standard.string(forKey: "sortRule") ?? "")
+        ?? .nameAscending
+
+    override func loadView() {
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 1180, height: 860))
+        root.wantsLayer = true
+        root.layer?.backgroundColor = NSColor(calibratedWhite: 0.055, alpha: 1).cgColor
+        view = root
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        backingScale = view.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        stripVisible = UserDefaults.standard.object(forKey: "showFilmstrip") as? Bool ?? true
+        stripToggle.setButtonType(.toggle)
+        stripToggle.state = stripVisible ? .on : .off
+
+        buildTopBar()
+        buildBottomBar()
+        buildFilmstrip()
+        buildCanvas()
+        view.addSubview(canvas)
+        buildCompareCanvas()
+        // 信息面板要盖在画布之上：画布自己会填满整个区域，后加才不会被盖住
+        buildInfoPanel()
+    }
+
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        backingScale = view.window?.backingScaleFactor ?? backingScale
+        view.window?.makeFirstResponder(canvas)
+        if urls.isEmpty,
+           let last = UserDefaults.standard.string(forKey: "lastFolder"),
+           FileManager.default.fileExists(atPath: last) {
+            loadFolder(URL(fileURLWithPath: last))
+        }
+    }
+
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        let bounds = view.bounds
+        let topHeight: CGFloat = 46
+        let bottomHeight: CGFloat = 30
+        let stripWidth: CGFloat = stripVisible ? 148 : 0
+
+        topBar.frame = NSRect(x: 0, y: bounds.height - topHeight, width: bounds.width, height: topHeight)
+        bottomBar.frame = NSRect(x: 0, y: 0, width: bounds.width, height: bottomHeight)
+        stripScroll.frame = NSRect(x: 0, y: bottomHeight, width: stripWidth,
+                                   height: bounds.height - topHeight - bottomHeight)
+        stripScroll.isHidden = !stripVisible
+        let contentX: CGFloat = stripVisible ? stripWidth + 1 : 0
+        let contentWidth = bounds.width - contentX
+        let contentHeight = bounds.height - topHeight - bottomHeight
+
+        if compareOn {
+            let leftWidth = floor((contentWidth - 1) / 2)
+            canvas.frame = NSRect(x: contentX, y: bottomHeight,
+                                  width: leftWidth, height: contentHeight)
+            compareCanvas.frame = NSRect(x: contentX + leftWidth + 1, y: bottomHeight,
+                                         width: contentWidth - leftWidth - 1,
+                                         height: contentHeight)
+            compareLabel.frame = NSRect(x: compareCanvas.frame.minX + 14,
+                                        y: compareCanvas.frame.maxY - 26,
+                                        width: max(0, compareCanvas.frame.width - 28),
+                                        height: 16)
+        } else {
+            canvas.frame = NSRect(x: contentX, y: bottomHeight,
+                                  width: contentWidth, height: contentHeight)
+        }
+        compareCanvas.isHidden = !compareOn
+        compareLabel.isHidden = !compareOn
+
+        if stripVisible {
+            strip.frame = NSRect(x: 0, y: 0, width: stripWidth, height: strip.requiredHeight())
+        }
+
+        guard !infoPanel.isHidden else { return }
+        let infoWidth: CGFloat = min(300, max(200, contentWidth - 40))
+        let innerWidth = infoWidth - 28
+        // 让文本按实际宽度排版，再取排版高度；路径很长时也能正确换行而不是被截断
+        infoText.frame = NSRect(x: 14, y: 12, width: innerWidth, height: 400)
+        infoText.textContainer?.containerSize = NSSize(width: innerWidth,
+                                                       height: .greatestFiniteMagnitude)
+        infoText.layoutManager?.ensureLayout(for: infoText.textContainer!)
+        let usedHeight = infoText.layoutManager?.usedRect(for: infoText.textContainer!).height ?? 20
+        let labelHeight = ceil(usedHeight)
+        let infoHeight = labelHeight + 24
+        infoPanel.frame = NSRect(x: bounds.width - infoWidth - 18,
+                                 y: bounds.height - topHeight - infoHeight - 18,
+                                 width: infoWidth, height: infoHeight)
+        infoText.frame = NSRect(x: 14, y: 12, width: innerWidth, height: labelHeight)
+    }
+
+    // MARK: 界面搭建
+
+    private func buildTopBar() {
+        topBar.wantsLayer = true
+        topBar.layer?.backgroundColor = NSColor(calibratedWhite: 0.085, alpha: 1).cgColor
+        view.addSubview(topBar)
+        sortButton.toolTip = "排序：\(currentSort.title)"
+
+        compareToggle.setButtonType(.toggle)
+        compareToggle.toolTip = "并排对比两张图"
+        comparePicker.controlSize = .small
+        comparePicker.font = .systemFont(ofSize: 11)
+        comparePicker.target = self
+        comparePicker.action = #selector(compareSelectionChanged)
+        comparePicker.isHidden = true
+        comparePicker.toolTip = "选择右侧要对比的图片"
+        comparePicker.setContentHuggingPriority(.init(1), for: .horizontal)
+        comparePicker.widthAnchor.constraint(lessThanOrEqualToConstant: 190).isActive = true
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.init(1), for: .horizontal)
+
+        let stack = NSStackView(views: [
+            stripToggle,
+            sortButton,
+            makeButton("打开文件夹", action: #selector(chooseFolder)),
+            makeButton("打开图片", action: #selector(chooseFiles)),
+            spacer,
+            makeButton("适合窗口", action: #selector(fitWindow),
+                       tip: "整张图缩放到窗口内显示"),
+            makeButton("100%", action: #selector(actualSize),
+                       tip: "原图 1 个像素 = 屏幕 1 个物理像素"),
+            makeButton("＋", action: #selector(zoomIn)),
+            makeButton("－", action: #selector(zoomOut)),
+            makeButton("旋转", action: #selector(rotateClockwise)),
+            makeButton("信息", action: #selector(toggleInfo)),
+            compareToggle,
+            comparePicker,
+            makeButton("全屏", action: #selector(toggleFullScreen))
+        ])
+        stack.orientation = .horizontal
+        stack.spacing = 6
+        stack.alignment = .centerY
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        topBar.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: topBar.leadingAnchor, constant: 14),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: topBar.trailingAnchor, constant: -14),
+            stack.centerYAnchor.constraint(equalTo: topBar.centerYAnchor)
+        ])
+    }
+
+    private func makeButton(_ title: String, action: Selector, tip: String? = nil) -> NSButton {
+        let button = NSButton(title: title, target: self, action: action)
+        button.bezelStyle = .rounded
+        button.controlSize = .small
+        button.font = .systemFont(ofSize: 11.5)
+        button.toolTip = tip
+        button.setContentHuggingPriority(.init(50), for: .horizontal)
+        return button
+    }
+
+    private func buildBottomBar() {
+        bottomBar.wantsLayer = true
+        bottomBar.layer?.backgroundColor = NSColor(calibratedWhite: 0.085, alpha: 1).cgColor
+        view.addSubview(bottomBar)
+
+        for label in [nameLabel, indexLabel, zoomLabel, hintLabel] {
+            label.font = .systemFont(ofSize: 11)
+            label.textColor = NSColor(calibratedWhite: 0.62, alpha: 1)
+            label.lineBreakMode = .byTruncatingMiddle
+            label.cell?.lineBreakMode = .byTruncatingMiddle
+            label.translatesAutoresizingMaskIntoConstraints = false
+            bottomBar.addSubview(label)
+        }
+        nameLabel.textColor = NSColor(calibratedWhite: 0.86, alpha: 1)
+        hintLabel.textColor = NSColor(calibratedWhite: 0.38, alpha: 1)
+        hintLabel.setContentCompressionResistancePriority(.init(40), for: .horizontal)
+        nameLabel.setContentCompressionResistancePriority(.init(60), for: .horizontal)
+
+        NSLayoutConstraint.activate([
+            nameLabel.leadingAnchor.constraint(equalTo: bottomBar.leadingAnchor, constant: 14),
+            nameLabel.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
+            nameLabel.widthAnchor.constraint(lessThanOrEqualTo: bottomBar.widthAnchor, multiplier: 0.34),
+
+            hintLabel.centerXAnchor.constraint(equalTo: bottomBar.centerXAnchor),
+            hintLabel.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
+            hintLabel.widthAnchor.constraint(lessThanOrEqualTo: bottomBar.widthAnchor, multiplier: 0.42),
+
+            zoomLabel.trailingAnchor.constraint(equalTo: indexLabel.leadingAnchor, constant: -16),
+            zoomLabel.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
+            zoomLabel.widthAnchor.constraint(equalToConstant: 92),
+
+            indexLabel.trailingAnchor.constraint(equalTo: bottomBar.trailingAnchor, constant: -14),
+            indexLabel.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
+            indexLabel.widthAnchor.constraint(equalToConstant: 84)
+        ])
+    }
+
+    private func buildFilmstrip() {
+        stripScroll.hasVerticalScroller = true
+        stripScroll.drawsBackground = true
+        stripScroll.backgroundColor = NSColor(calibratedWhite: 0.075, alpha: 1)
+        stripScroll.borderType = .noBorder
+        stripScroll.scrollerStyle = .overlay
+        strip.delegate = self
+        stripScroll.documentView = strip
+        view.addSubview(stripScroll)
+    }
+
+    private func buildCanvas() {
+        canvas.onPrevious = { [weak self] in self?.previousImage() }
+        canvas.onNext = { [weak self] in self?.nextImage() }
+        canvas.onBackingScaleChanged = { [weak self] scale in
+            guard let self else { return }
+            self.backingScale = scale
+            if self.currentIndex >= 0 { self.showImage(at: self.currentIndex) }
+        }
+        canvas.onScaleChange = { [weak self] scale in
+            guard let self else { return }
+            self.zoomLabel.stringValue = self.canvasScaleText(scale)
+        }
+        canvas.onDropFiles = { [weak self] items in
+            self?.openDropped(items)
+        }
+        canvas.onKeyEvent = { [weak self] event in
+            self?.handleKey(event) ?? false
+        }
+    }
+
+    private func buildCompareCanvas() {
+        compareCanvas.isHidden = true
+        compareCanvas.onPrevious = { [weak self] in self?.stepCompare(-1) }
+        compareCanvas.onNext = { [weak self] in self?.stepCompare(1) }
+        compareCanvas.onBackingScaleChanged = { [weak self] scale in
+            guard let self else { return }
+            self.backingScale = scale
+            if self.currentIndex >= 0 { self.showImage(at: self.currentIndex) }
+            if self.compareOn, self.compareIndex >= 0 { showCompare(at: self.compareIndex) }
+        }
+        compareCanvas.onKeyEvent = { [weak self] event in
+            self?.handleKey(event) ?? false
+        }
+        compareCanvas.onDropFiles = { [weak self] items in
+            self?.handleCompareDrop(items)
+        }
+        view.addSubview(compareCanvas)
+
+        compareLabel.isHidden = true
+        compareLabel.font = .systemFont(ofSize: 11)
+        compareLabel.textColor = NSColor(calibratedWhite: 0.7, alpha: 1)
+        compareLabel.lineBreakMode = .byTruncatingMiddle
+        compareLabel.cell?.lineBreakMode = .byTruncatingMiddle
+        view.addSubview(compareLabel)
+    }
+
+    private func buildInfoPanel() {
+        infoPanel.material = .hudWindow
+        infoPanel.blendingMode = .withinWindow
+        infoPanel.state = .active
+        infoPanel.wantsLayer = true
+        infoPanel.layer?.cornerRadius = 10
+        infoPanel.layer?.masksToBounds = true
+        infoPanel.isHidden = true
+        infoText.isEditable = false
+        infoText.isSelectable = true
+        infoText.drawsBackground = false
+        infoText.textContainerInset = NSSize(width: 0, height: 0)
+        infoText.isVerticallyResizable = true
+        infoText.isHorizontallyResizable = false
+        infoText.font = .systemFont(ofSize: 11.5)
+        infoText.textColor = NSColor(calibratedWhite: 0.9, alpha: 1)
+        infoText.textContainer?.lineFragmentPadding = 0
+        infoText.textContainer?.widthTracksTextView = false
+        infoPanel.addSubview(infoText)
+        view.addSubview(infoPanel)
+    }
+
+    // MARK: 打开文件
+
+    private var lastDirectory: URL {
+        if let folder = urls.first?.deletingLastPathComponent() { return folder }
+        return FileManager.default.homeDirectoryForCurrentUser
+    }
+
+    @objc func chooseFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.message = "选择一个图片文件夹"
+        panel.directoryURL = lastDirectory
+        guard let window = view.window else { return }
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            self?.loadFolder(url)
+        }
+    }
+
+    @objc func chooseFiles() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [.image]
+        panel.message = "选择一张或多张图片"
+        panel.directoryURL = lastDirectory
+        guard let window = view.window else { return }
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, !panel.urls.isEmpty else { return }
+            self?.loadFiles(panel.urls)
+        }
+    }
+
+    func loadFolder(_ folder: URL) {
+        let list = PhotoCore.collectImages(in: folder, sort: currentSort)
+        guard !list.isEmpty else {
+            // 空文件夹只是提示，不打断当前正在看的图
+            showTransientHint("这个文件夹里没有可显示的图片")
+            return
+        }
+        UserDefaults.standard.set(folder.path, forKey: "lastFolder")
+        setImages(list, startAt: 0)
+    }
+
+    func loadFiles(_ files: [URL]) {
+        if files.count == 1, let first = files.first, PhotoCore.isImageURL(first) {
+            let folder = first.deletingLastPathComponent()
+            let list = PhotoCore.collectImages(in: folder, sort: currentSort)
+            if let index = list.firstIndex(of: first) {
+                UserDefaults.standard.set(folder.path, forKey: "lastFolder")
+                setImages(list, startAt: index)
+                return
+            }
+        }
+        let list = PhotoCore.sortedImageFiles(files, sort: currentSort)
+        guard !list.isEmpty else { return }
+        setImages(list, startAt: 0)
+    }
+
+    private func openDropped(_ items: [URL]) {
+        if items.count == 1, let only = items.first {
+            // 拖进来的就是列表里的某张图：直接跳转，不要重置整个列表
+            if let index = urls.firstIndex(where: {
+                $0.standardizedFileURL == only.standardizedFileURL
+            }) {
+                showImage(at: index)
+                return
+            }
+            var isDirectory: ObjCBool = false
+            if FileManager.default.fileExists(atPath: only.path, isDirectory: &isDirectory),
+               isDirectory.boolValue {
+                loadFolder(only)
+                return
+            }
+        }
+        loadFiles(items)
+    }
+
+    private func setImages(_ list: [URL], startAt index: Int) {
+        urls = list
+        strip.urls = list
+        strip.frame = NSRect(x: 0, y: 0, width: stripScroll.frame.width, height: strip.requiredHeight())
+
+        comparePicker.removeAllItems()
+        comparePicker.addItems(withTitles: list.map { $0.lastPathComponent })
+        compareIndex = -1
+        showImage(at: index)
+        if compareOn, urls.count > 1 {
+            compareIndex = index + 1 < urls.count ? index + 1 : max(0, index - 1)
+            comparePicker.selectItem(at: compareIndex)
+            showCompare(at: compareIndex)
+        }
+    }
+
+    // MARK: 展示
+
+    private func showImage(at index: Int) {
+        guard urls.indices.contains(index) else { return }
+        currentIndex = index
+        strip.selectedIndex = index
+        strip.scrollToVisible(index: index)
+
+        let url = urls[index]
+        canvas.currentURL = url
+        nameLabel.stringValue = url.lastPathComponent
+        indexLabel.stringValue = "\(index + 1) / \(urls.count)"
+        canvas.canGoPrevious = index > 0
+        canvas.canGoNext = index < urls.count - 1
+
+        // 对比模式下让主图和对比图始终不是同一张
+        if compareOn, compareIndex == index, urls.count > 1 {
+            let candidate = index + 1 < urls.count ? index + 1 : 0
+            comparePicker.selectItem(at: candidate)
+            showCompare(at: candidate)
+        }
+
+        let token = UUID()
+        loadToken = token
+        let scale = backingScale
+
+        if let cached = imageCache.image(for: url, scale: scale) {
+            applyMain(cached, url: url)
+            prefetchNeighbors(around: index)
+            return
+        }
+
+        loadQueue.async { [weak self] in
+            autoreleasepool {
+                let loaded = PhotoCore.loadDisplayImage(url, backingScale: scale)
+                DispatchQueue.main.async {
+                    guard let self, self.loadToken == token else { return }
+                    guard let loaded else {
+                        self.canvas.showMessage("这张图片无法解码：\(url.lastPathComponent)")
+                        self.zoomLabel.stringValue = ""
+                        return
+                    }
+                    self.imageCache.store(loaded)
+                    self.applyMain(loaded, url: url)
+                    self.prefetchNeighbors(around: index)
+                }
+            }
+        }
+    }
+
+    private func applyMain(_ loaded: LoadedImage, url: URL) {
+        canvas.present(image: loaded.image, cg: loaded.cg)
+        var lines = loaded.quality.lines
+        lines.append("")
+        lines.append(contentsOf: PhotoCore.metadataLines(
+            for: url, pixelSize: CGSize(width: loaded.cg.width, height: loaded.cg.height)))
+        infoText.string = lines.joined(separator: "\n")
+        if !infoPanel.isHidden { viewDidLayout() }
+    }
+
+    /// 预解码前后各一张，翻图时直接从缓存取，避免等待
+    private func prefetchNeighbors(around index: Int) {
+        guard urls.count > 1 else { return }
+        let scale = backingScale
+        for offset in [1, -1] {
+            let target = index + offset
+            guard urls.indices.contains(target) else { continue }
+            let url = urls[target]
+            if imageCache.image(for: url, scale: scale) != nil { continue }
+            prefetchQueue.async { [weak self] in
+                guard let self else { return }
+                autoreleasepool {
+                    if let loaded = PhotoCore.loadDisplayImage(url, backingScale: scale) {
+                        self.imageCache.store(loaded)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: 对比模式
+
+    /// 从左侧列表（或访达）拖一张图到对比栏。主动拖入时允许同图
+    /// （比如想看同图放大两个局部做对比），主图自动切换时才强制不同。
+    private func handleCompareDrop(_ items: [URL]) {
+        guard let url = items.first else { return }
+        if !compareOn {
+            compareOn = true
+            compareToggle.state = .on
+            comparePicker.isHidden = false
+        }
+        viewDidLayout()
+
+        if let index = urls.firstIndex(where: { $0.standardizedFileURL == url.standardizedFileURL }) {
+            comparePicker.selectItem(at: index)
+            showCompare(at: index)
+            return
+        }
+
+        // 列表外的图片：直接装进对比栏，不加入图片列表
+        compareIndex = -1
+        // 清掉下拉框里的高亮，否则会显示一个跟画面对不上的选中项
+        comparePicker.select(nil)
+        compareCanvas.currentURL = url
+        compareCanvas.canGoPrevious = false
+        compareCanvas.canGoNext = false
+        compareLabel.stringValue = "对比：\(url.lastPathComponent)"
+
+        let token = UUID()
+        compareToken = token
+        let scale = backingScale
+        if let cached = imageCache.image(for: url, scale: scale) {
+            compareCanvas.present(image: cached.image, cg: cached.cg)
+            return
+        }
+        prefetchQueue.async { [weak self] in
+            autoreleasepool {
+                let loaded = PhotoCore.loadDisplayImage(url, backingScale: scale)
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    guard self.compareToken == token, let loaded else {
+                        self.compareCanvas.showMessage("无法解码这张图片")
+                        return
+                    }
+                    self.imageCache.store(loaded)
+                    self.compareCanvas.present(image: loaded.image, cg: loaded.cg)
+                }
+            }
+        }
+    }
+
+    /// 底部提示条临时显示一条信息，几秒后自动恢复默认文案（不打断当前画面）
+    private func showTransientHint(_ text: String) {
+        hintResetWork?.cancel()
+        hintLabel.textColor = NSColor(calibratedRed: 1.0, green: 0.72, blue: 0.28, alpha: 1)
+        hintLabel.stringValue = text
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.hintLabel.textColor = NSColor(calibratedWhite: 0.38, alpha: 1)
+            self.hintLabel.stringValue = ViewerController.defaultHint
+        }
+        hintResetWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
+    }
+
+    @objc func toggleCompare() {
+        compareOn = compareToggle.state == .on
+        comparePicker.isHidden = !compareOn
+        if compareOn {
+            guard urls.count > 1 else {
+                compareOn = false
+                compareToggle.state = .off
+                comparePicker.isHidden = true
+                viewDidLayout()
+                showTransientHint("至少需要两张图片才能对比")
+                return
+            }
+            if compareIndex < 0 || compareIndex == currentIndex || compareIndex >= urls.count {
+                compareIndex = urls.indices.contains(currentIndex + 1)
+                    ? currentIndex + 1 : max(0, currentIndex - 1)
+            }
+            comparePicker.selectItem(at: compareIndex)
+            showCompare(at: compareIndex)
+        }
+        viewDidLayout()
+        view.window?.makeFirstResponder(canvas)
+    }
+
+    @objc private func compareSelectionChanged() {
+        let index = comparePicker.indexOfSelectedItem
+        guard index >= 0 else {
+            if compareIndex >= 0 { comparePicker.selectItem(at: compareIndex) }
+            return
+        }
+        showCompare(at: index)
+    }
+
+    /// 右侧画布切换对比图；步进时直接照目标走，允许和主图同一张
+    private func stepCompare(_ delta: Int) {
+        let target = compareIndex + delta
+        guard urls.indices.contains(target) else { return }
+        comparePicker.selectItem(at: target)
+        showCompare(at: target)
+    }
+
+    private func showCompare(at index: Int) {
+        guard urls.indices.contains(index) else { return }
+        compareIndex = index
+        let url = urls[index]
+        compareCanvas.currentURL = url
+        compareCanvas.canGoPrevious = index > 0
+        compareCanvas.canGoNext = index < urls.count - 1
+        compareLabel.stringValue = "对比：\(url.lastPathComponent)"
+
+        let token = UUID()
+        compareToken = token
+        let scale = backingScale
+        if let cached = imageCache.image(for: url, scale: scale) {
+            compareCanvas.present(image: cached.image, cg: cached.cg)
+            return
+        }
+        prefetchQueue.async { [weak self] in
+            autoreleasepool {
+                let loaded = PhotoCore.loadDisplayImage(url, backingScale: scale)
+                DispatchQueue.main.async {
+                    guard let self, self.compareToken == token, let loaded else { return }
+                    self.imageCache.store(loaded)
+                    self.compareCanvas.present(image: loaded.image, cg: loaded.cg)
+                }
+            }
+        }
+    }
+
+    private func canvasScaleText(_ scale: CGFloat) -> String {
+        if canvas.image == nil { return "" }
+        let percent = Int(round(scale * 100))
+        if abs(scale - canvas.fitScale) < 0.005 && canvas.fitScale != 1 {
+            return "适合窗口 \(percent)%"
+        }
+        return "\(percent)%"
+    }
+
+    // MARK: 动作
+
+    /// 排序按钮弹出的规则菜单
+    @objc private func showSortMenu(_ sender: NSButton) {
+        let menu = NSMenu()
+        for rule in PhotoCore.PhotoSort.allCases {
+            let item = NSMenuItem(title: rule.title,
+                                  action: #selector(applySortRule(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = rule.rawValue
+            item.state = rule == currentSort ? .on : .off
+            menu.addItem(item)
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.minY), in: sender)
+    }
+
+    @objc private func applySortRule(_ item: NSMenuItem) {
+        guard let raw = item.representedObject as? String,
+              let rule = PhotoCore.PhotoSort(rawValue: raw) else { return }
+        currentSort = rule
+        UserDefaults.standard.set(rule.rawValue, forKey: "sortRule")
+        sortButton.toolTip = "排序：\(rule.title)"
+        guard !urls.isEmpty else { return }
+        let currentURL = urls.indices.contains(currentIndex) ? urls[currentIndex] : nil
+        let sorted = rule.applied(to: urls)
+        let start = currentURL.flatMap { target in sorted.firstIndex { $0 == target } } ?? 0
+        setImages(sorted, startAt: start)
+    }
+
+    @objc func toggleFilmstrip() {
+        stripVisible.toggle()
+        UserDefaults.standard.set(stripVisible, forKey: "showFilmstrip")
+        stripToggle.state = stripVisible ? .on : .off
+        viewDidLayout()
+    }
+
+    @objc func fitWindow() { canvas.fitToWindow() }
+
+    @objc func actualSize() { canvas.setActualSize() }
+
+    @objc func zoomIn() { canvas.zoom(by: 1.25) }
+
+    @objc func zoomOut() { canvas.zoom(by: 0.8) }
+
+    @objc func rotateClockwise() {
+        guard let cg = canvas.cgImage,
+              let rotated = PhotoCore.rotateCGImage(cg, clockwise: true) else { return }
+        let size = NSSize(width: CGFloat(rotated.width) / backingScale,
+                          height: CGFloat(rotated.height) / backingScale)
+        canvas.replaceImage(NSImage(cgImage: rotated, size: size), cg: rotated)
+    }
+
+    @objc func toggleInfo() {
+        infoPanel.isHidden.toggle()
+        viewDidLayout()
+    }
+
+    @objc func toggleFullScreen() {
+        view.window?.toggleFullScreen(nil)
+    }
+
+    @objc func nextImage() {
+        guard !urls.isEmpty else { return }
+        showImage(at: min(currentIndex + 1, urls.count - 1))
+    }
+
+    @objc func previousImage() {
+        guard !urls.isEmpty else { return }
+        showImage(at: max(currentIndex - 1, 0))
+    }
+
+    func filmstrip(_ strip: FilmstripView, didSelect index: Int) {
+        showImage(at: index)
+    }
+
+    // MARK: 键盘
+
+    func handleGlobalKey(_ event: NSEvent) -> Bool {
+        guard event.modifierFlags.intersection([.command, .option, .control]).isEmpty else {
+            return false
+        }
+        return handleKey(event)
+    }
+
+    private func handleKey(_ event: NSEvent) -> Bool {
+        switch event.keyCode {
+        case 123: previousImage(); return true
+        case 124: nextImage(); return true
+        case 53:
+            if view.window?.styleMask.contains(.fullScreen) == true {
+                view.window?.toggleFullScreen(nil)
+                return true
+            }
+            return false
+        default: break
+        }
+        switch event.charactersIgnoringModifiers?.lowercased() {
+        case " ":
+            if canvas.isFitted { canvas.setActualSize() } else { canvas.fitToWindow() }
+            return true
+        case "f", "9": canvas.fitToWindow(); return true
+        case "0", "1": canvas.setActualSize(); return true
+        case "+", "=": canvas.zoom(by: 1.25); return true
+        case "-", "_": canvas.zoom(by: 0.8); return true
+        case "r": rotateClockwise(); return true
+        case "i": toggleInfo(); return true
+        case "l": toggleFilmstrip(); return true
+        default: return false
+        }
+    }
+}
+
+// MARK: - AppDelegate
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    var window: NSWindow!
+    let viewer = ViewerController()
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        buildMenu()
+
+        // 不再使用 fullSizeContentView，内容区自动避开左上角红绿灯按钮
+        window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1180, height: 860),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Photo Lens"
+        window.titlebarAppearsTransparent = true
+        window.backgroundColor = NSColor(calibratedWhite: 0.055, alpha: 1)
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.minSize = NSSize(width: 760, height: 540)
+        window.contentViewController = viewer
+        window.delegate = self
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, NSApp.keyWindow === self.window else { return event }
+            return self.viewer.handleGlobalKey(event) ? nil : event
+        }
+
+        let args = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("-") }
+        if !args.isEmpty {
+            openPaths(Array(args))
+        }
+
+        // 自检用：把窗口内容渲染成 PNG 后退出（不参与日常使用）
+        if let snapshotPath = ProcessInfo.processInfo.environment["PHOTOLENS_SNAPSHOT"] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                self.writeSnapshot(to: snapshotPath)
+                NSApp.terminate(nil)
+            }
+        }
+    }
+
+    private func writeSnapshot(to path: String) {
+        guard let contentView = window.contentView,
+              let rep = contentView.bitmapImageRepForCachingDisplay(in: contentView.bounds) else { return }
+        contentView.cacheDisplay(in: contentView.bounds, to: rep)
+        try? rep.representation(using: .png, properties: [:])?
+            .write(to: URL(fileURLWithPath: path))
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        openPaths(urls.map { $0.path })
+    }
+
+    private func openPaths(_ paths: [String]) {
+        var folders: [URL] = []
+        var files: [URL] = []
+        for path in paths {
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) else { continue }
+            let url = URL(fileURLWithPath: path)
+            if isDirectory.boolValue { folders.append(url) } else { files.append(url) }
+        }
+        if let folder = folders.first {
+            viewer.loadFolder(folder)
+        } else if !files.isEmpty {
+            viewer.loadFiles(files)
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    private func buildMenu() {
+        let mainMenu = NSMenu()
+
+        let appItem = NSMenuItem()
+        mainMenu.addItem(appItem)
+        let appMenu = NSMenu()
+        let about = NSMenuItem(title: "关于 Photo Lens",
+                               action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
+                               keyEquivalent: "")
+        about.target = NSApp
+        appMenu.addItem(about)
+        appMenu.addItem(NSMenuItem.separator())
+        let hide = NSMenuItem(title: "隐藏 Photo Lens", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        hide.target = NSApp
+        appMenu.addItem(hide)
+        let quit = NSMenuItem(title: "退出 Photo Lens", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        quit.target = NSApp
+        appMenu.addItem(quit)
+        appItem.submenu = appMenu
+
+        let fileItem = NSMenuItem()
+        mainMenu.addItem(fileItem)
+        let fileMenu = NSMenu(title: "文件")
+        add(to: fileMenu, title: "打开文件夹…", action: #selector(ViewerController.chooseFolder), key: "o")
+        add(to: fileMenu, title: "打开图片…", action: #selector(ViewerController.chooseFiles), key: "O")
+        fileItem.submenu = fileMenu
+
+        let viewItem = NSMenuItem()
+        mainMenu.addItem(viewItem)
+        let viewMenu = NSMenu(title: "视图")
+        add(to: viewMenu, title: "显示/隐藏列表", action: #selector(ViewerController.toggleFilmstrip), key: "l")
+        add(to: viewMenu, title: "适合窗口", action: #selector(ViewerController.fitWindow), key: "9")
+        add(to: viewMenu, title: "实际大小", action: #selector(ViewerController.actualSize), key: "0")
+        add(to: viewMenu, title: "放大", action: #selector(ViewerController.zoomIn), key: "+")
+        add(to: viewMenu, title: "缩小", action: #selector(ViewerController.zoomOut), key: "-")
+        add(to: viewMenu, title: "顺时针旋转", action: #selector(ViewerController.rotateClockwise), key: "r")
+        add(to: viewMenu, title: "图片信息", action: #selector(ViewerController.toggleInfo), key: "i")
+        viewMenu.addItem(NSMenuItem.separator())
+        add(to: viewMenu, title: "进入全屏", action: #selector(ViewerController.toggleFullScreen), key: "f")
+        add(to: viewMenu, title: "上一张", action: #selector(ViewerController.previousImage), key: "[")
+        add(to: viewMenu, title: "下一张", action: #selector(ViewerController.nextImage), key: "]")
+        viewItem.submenu = viewMenu
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    private func add(to menu: NSMenu, title: String, action: Selector, key: String) {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        item.target = viewer
+        menu.addItem(item)
+    }
+}
+
+// MARK: - 启动
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.setActivationPolicy(.regular)
+app.run()

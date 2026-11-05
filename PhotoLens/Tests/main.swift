@@ -1,0 +1,259 @@
+import Cocoa
+import ImageIO
+
+// 轻量断言框架：全部通过返回 0，失败返回 1
+var failures = 0
+func check(_ name: String, _ condition: @autoclosure () -> Bool, _ detail: String = "") {
+    if condition() {
+        print("PASS  \(name)")
+    } else {
+        failures += 1
+        print("FAIL  \(name)  \(detail)")
+    }
+}
+func nearlyEqual(_ a: CGFloat, _ b: CGFloat, tolerance: CGFloat = 0.5) -> Bool {
+    abs(a - b) < tolerance
+}
+
+// MARK: 1. 文件名排序
+
+let names = ["b.jpg", "A2.JPG", "a10.jpg", "a1.jpg"].map { URL(fileURLWithPath: "/tmp/" + $0) }
+let sorted = PhotoCore.sortedByName(names).map { $0.lastPathComponent }
+check("排序结果", sorted == ["a1.jpg", "A2.JPG", "a10.jpg", "b.jpg"], "得到 \(sorted)")
+
+// MARK: 2. 适配窗口的缩放比
+
+var t = ViewTransform(viewSize: CGSize(width: 1000, height: 700),
+                      imageSize: CGSize(width: 2000, height: 3000))
+let expectedFit: CGFloat = min(952.0 / 2000.0, 652.0 / 3000.0)
+check("fitScale 取较小边", nearlyEqual(t.fitScale, expectedFit, tolerance: 0.001),
+      "得到 \(t.fitScale)，期望 \(expectedFit)")
+t.fit()
+check("fit 后 scale 等于 fitScale", nearlyEqual(t.scale, expectedFit, tolerance: 0.001))
+
+var small = ViewTransform(viewSize: CGSize(width: 1000, height: 700),
+                          imageSize: CGSize(width: 100, height: 80))
+check("小图不被放大", nearlyEqual(small.fitScale, 1, tolerance: 0.001), "得到 \(small.fitScale)")
+
+// MARK: 3. 缩放锚点不漂移
+
+// 适配状态下图片小于视口，居中夹取会让水平锚点失效；
+// 放大到超过视口后再检查锚点不漂移
+t.setScale(1, resetOffset: true)
+let anchor = CGPoint(x: 700, y: 500)
+let beforePoint = CGPoint(x: (anchor.x - t.viewSize.width / 2 - t.offset.x) / t.scale,
+                          y: (anchor.y - t.viewSize.height / 2 - t.offset.y) / t.scale)
+t.zoom(by: 1.5, anchor: anchor)
+let afterPoint = CGPoint(x: (anchor.x - t.viewSize.width / 2 - t.offset.x) / t.scale,
+                         y: (anchor.y - t.viewSize.height / 2 - t.offset.y) / t.scale)
+check("缩放锚点保持不动",
+      nearlyEqual(beforePoint.x, afterPoint.x) && nearlyEqual(beforePoint.y, afterPoint.y),
+      "before \(beforePoint) after \(afterPoint)")
+
+// MARK: 4. 缩放上下限
+
+t.zoom(by: 1000, anchor: anchor)
+check("放大不超过上限", t.scale <= ViewTransform.maxScale, "得到 \(t.scale)")
+t.zoom(by: 0.0000001, anchor: anchor)
+check("缩小不低于下限", t.scale >= ViewTransform.minScale, "得到 \(t.scale)")
+
+// MARK: 5. 平移累加与边界夹取
+
+var p = ViewTransform(viewSize: CGSize(width: 800, height: 600),
+                      imageSize: CGSize(width: 400, height: 300))
+p.fit()
+p.pan(dx: 50, dy: 50)
+check("图片小于窗口时不允许平移", p.offset == .zero, "得到 \(p.offset)")
+
+var q = ViewTransform(viewSize: CGSize(width: 800, height: 600),
+                      imageSize: CGSize(width: 1600, height: 1200))
+q.setScale(1, resetOffset: true)
+q.pan(dx: 10, dy: 10)
+q.pan(dx: 10, dy: 10)
+check("平移逐次累加", nearlyEqual(q.offset.x, 20) && nearlyEqual(q.offset.y, 20),
+      "得到 \(q.offset)")
+q.pan(dx: 100000, dy: 100000)
+check("平移被夹在边界内",
+      nearlyEqual(q.offset.x, CGFloat(1600 - 800) / 2)
+        && nearlyEqual(q.offset.y, CGFloat(1200 - 600) / 2),
+      "得到 \(q.offset)")
+
+// MARK: 6. 旋转
+
+func makeBitmap(width: Int, height: Int) -> CGImage? {
+    guard let ctx = CGContext(data: nil, width: width, height: height,
+                              bitsPerComponent: 8, bytesPerRow: 0,
+                              space: CGColorSpaceCreateDeviceRGB(),
+                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+    ctx.setFillColor(NSColor.systemRed.cgColor)
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    return ctx.makeImage()
+}
+
+if let base = makeBitmap(width: 4, height: 2),
+   let rotated = PhotoCore.rotateCGImage(base, clockwise: true) {
+    check("旋转后宽高互换", rotated.width == 2 && rotated.height == 4,
+          "得到 \(rotated.width)x\(rotated.height)")
+    var current = rotated
+    for _ in 0..<3 {
+        if let next = PhotoCore.rotateCGImage(current, clockwise: true) { current = next }
+    }
+    check("旋转四次回到原尺寸", current.width == 4 && current.height == 2,
+          "得到 \(current.width)x\(current.height)")
+} else {
+    check("构造测试位图", false)
+}
+
+// MARK: 7. 图片加载的像素映射（端到端）
+
+let tempURL = URL(fileURLWithPath: NSTemporaryDirectory())
+    .appendingPathComponent("photolens_test_\(UUID().uuidString).png")
+if let cg = makeBitmap(width: 100, height: 60),
+   let destination = CGImageDestinationCreateWithURL(tempURL as CFURL, "public.png" as CFString, 1, nil) {
+    CGImageDestinationAddImage(destination, cg, nil)
+    CGImageDestinationFinalize(destination)
+}
+
+if let loaded = PhotoCore.loadDisplayImage(tempURL, backingScale: 2) {
+    check("100% 对应 1 像素 : 1 屏幕像素",
+          nearlyEqual(loaded.image.size.width, 50, tolerance: 0.01)
+            && nearlyEqual(loaded.image.size.height, 30, tolerance: 0.01),
+          "得到 \(loaded.image.size)")
+    check("像素尺寸保留", loaded.cg.width == 100 && loaded.cg.height == 60)
+    let lines = PhotoCore.metadataLines(for: tempURL,
+                                        pixelSize: CGSize(width: 100, height: 60))
+    check("元信息首行为像素尺寸", lines.first == "100 × 60 像素", "得到 \(lines.first ?? "nil")")
+    check("元信息包含文件路径",
+          lines.contains { $0.hasPrefix("路径 ") && $0.contains("photolens_test_") },
+          "得到 \(lines.last ?? "nil")")
+} else {
+    check("加载临时 PNG", false)
+}
+
+if let thumb = PhotoCore.thumbnailImage(for: tempURL, maxPixel: 40) {
+    check("缩略图不超过上限", Int(max(thumb.size.width, thumb.size.height)) <= 40,
+          "得到 \(thumb.size)")
+} else {
+    check("生成缩略图", false)
+}
+try? FileManager.default.removeItem(at: tempURL)
+
+// MARK: 8. 画质评分
+
+func makePattern(width: Int, height: Int, block: Int) -> CGImage? {
+    guard let ctx = CGContext(data: nil, width: width, height: height,
+                              bitsPerComponent: 8, bytesPerRow: 0,
+                              space: CGColorSpaceCreateDeviceRGB(),
+                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+    ctx.setFillColor(NSColor.black.cgColor)
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    ctx.setFillColor(NSColor.white.cgColor)
+    for y in stride(from: 0, to: height, by: block) {
+        for x in stride(from: 0, to: width, by: block) where ((x / block) + (y / block)) % 2 == 0 {
+            ctx.fill(CGRect(x: x, y: y, width: block, height: block))
+        }
+    }
+    return ctx.makeImage()
+}
+
+func uniformImage(_ gray: CGFloat, width: Int = 400, height: Int = 400) -> CGImage? {
+    guard let ctx = CGContext(data: nil, width: width, height: height,
+                              bitsPerComponent: 8, bytesPerRow: 0,
+                              space: CGColorSpaceCreateDeviceRGB(),
+                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+    ctx.setFillColor(NSColor(calibratedWhite: gray, alpha: 1).cgColor)
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    return ctx.makeImage()
+}
+
+func itemScore(_ report: QualityReport, _ name: String) -> Double? {
+    report.items.first { $0.name == name }?.score
+}
+
+if let black = uniformImage(0) {
+    let report = PhotoCore.assessQuality(black)
+    check("全黑图曝光分很低", itemScore(report, "曝光") ?? 99 <= 2,
+          "曝光 \(itemScore(report, "曝光") ?? -1)")
+    check("全黑图总分低", report.score < 4, "得到 \(report.score)")
+}
+
+if let gray = uniformImage(0.5) {
+    let report = PhotoCore.assessQuality(gray)
+    check("纯灰图锐度接近 0", itemScore(report, "锐度") ?? 99 <= 1,
+          "锐度 \(itemScore(report, "锐度") ?? -1)")
+    check("纯灰图对比度低", itemScore(report, "对比") ?? 99 <= 2,
+          "对比 \(itemScore(report, "对比") ?? -1)")
+}
+
+if let checker = makePattern(width: 400, height: 400, block: 8) {
+    let report = PhotoCore.assessQuality(checker)
+    check("棋盘图锐度高", itemScore(report, "锐度") ?? -1 >= 7,
+          "锐度 \(itemScore(report, "锐度") ?? -1)")
+}
+
+if let large = makePattern(width: 2400, height: 1600, block: 8) {
+    let report = PhotoCore.assessQuality(large)
+    check("大图分辨率满分", itemScore(report, "分辨率") ?? -1 >= 9.9,
+          "分辨率 \(itemScore(report, "分辨率") ?? -1)")
+}
+
+// MARK: 9. 另存为 JPEG / PNG
+
+let jpegURL = URL(fileURLWithPath: NSTemporaryDirectory())
+    .appendingPathComponent("photolens_save_\(UUID().uuidString).jpg")
+let pngURL = URL(fileURLWithPath: NSTemporaryDirectory())
+    .appendingPathComponent("photolens_save_\(UUID().uuidString).png")
+if let cg = makeBitmap(width: 120, height: 80) {
+    check("另存 JPEG 返回成功", PhotoCore.save(cg, to: jpegURL, format: .jpeg))
+    check("JPEG 文件已写入", FileManager.default.fileExists(atPath: jpegURL.path))
+    if let reloaded = PhotoCore.loadDisplayImage(jpegURL, backingScale: 1) {
+        check("JPEG 尺寸一致", reloaded.cg.width == 120 && reloaded.cg.height == 80,
+              "得到 \(reloaded.cg.width)x\(reloaded.cg.height)")
+    } else {
+        check("JPEG 可再解码", false)
+    }
+    check("另存 PNG 返回成功", PhotoCore.save(cg, to: pngURL, format: .png))
+    check("PNG 文件已写入", FileManager.default.fileExists(atPath: pngURL.path))
+}
+try? FileManager.default.removeItem(at: jpegURL)
+try? FileManager.default.removeItem(at: pngURL)
+
+// MARK: 10. 列表排序规则
+
+let sortDir = URL(fileURLWithPath: NSTemporaryDirectory())
+    .appendingPathComponent("photolens_sort_\(UUID().uuidString)")
+try? FileManager.default.createDirectory(at: sortDir, withIntermediateDirectories: true)
+
+func makeFile(_ name: String, bytes: Int, date: Date) -> URL {
+    let url = sortDir.appendingPathComponent(name)
+    FileManager.default.createFile(atPath: url.path, contents: Data(repeating: 0, count: bytes))
+    try? FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+    return url
+}
+
+let older = Date(timeIntervalSince1970: 1000)
+let newer = Date(timeIntervalSince1970: 9000)
+let smallURL = makeFile("图 2.png", bytes: 100, date: newer)
+let largeURL = makeFile("图 10.png", bytes: 3000, date: older)
+
+let byName = PhotoCore.PhotoSort.nameAscending.applied(to: [largeURL, smallURL])
+check("按名称时 图 2 排在 图 10 前", byName.first == smallURL,
+      byName.map { $0.lastPathComponent }.joined(separator: ","))
+
+let byNameDesc = PhotoCore.PhotoSort.nameDescending.applied(to: [smallURL, largeURL])
+check("名称倒序反过来", byNameDesc.first == largeURL,
+      byNameDesc.map { $0.lastPathComponent }.joined(separator: ","))
+
+let byDate = PhotoCore.PhotoSort.dateNewest.applied(to: [largeURL, smallURL])
+check("修改时间新到旧", byDate.first == smallURL,
+      byDate.map { $0.lastPathComponent }.joined(separator: ","))
+
+let bySize = PhotoCore.PhotoSort.sizeLarge.applied(to: [smallURL, largeURL])
+check("文件大小大到小", bySize.first == largeURL,
+      bySize.map { $0.lastPathComponent }.joined(separator: ","))
+
+check("排序规则覆盖六种", PhotoCore.PhotoSort.allCases.count == 6)
+try? FileManager.default.removeItem(at: sortDir)
+
+print(failures == 0 ? "\n全部通过" : "\n失败 \(failures) 项")
+exit(failures == 0 ? 0 : 1)
