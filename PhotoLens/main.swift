@@ -441,6 +441,7 @@ final class CanvasView: NSView {
 
     var scale: CGFloat { transform.scale }
     var fitScale: CGFloat { transform.fitScale }
+    var imageLogicalSize: CGSize? { image?.size }
 
     var onPrevious: (() -> Void)?
     var onNext: (() -> Void)?
@@ -968,12 +969,17 @@ final class ViewerController: NSViewController, FilmstripDelegate {
         }
     }
 
+    /// 布局常量：窗口贴合图片比例时要用到同一套数值
+    private static let topBarHeight: CGFloat = 46
+    private static let bottomBarHeight: CGFloat = 30
+    private static let stripPanelWidth: CGFloat = 148
+
     override func viewDidLayout() {
         super.viewDidLayout()
         let bounds = view.bounds
-        let topHeight: CGFloat = 46
-        let bottomHeight: CGFloat = 30
-        let stripWidth: CGFloat = stripVisible ? 148 : 0
+        let topHeight = Self.topBarHeight
+        let bottomHeight = Self.bottomBarHeight
+        let stripWidth: CGFloat = stripVisible ? Self.stripPanelWidth : 0
 
         topBar.frame = NSRect(x: 0, y: bounds.height - topHeight, width: bounds.width, height: topHeight)
         bottomBar.frame = NSRect(x: 0, y: 0, width: bounds.width, height: bottomHeight)
@@ -1295,6 +1301,8 @@ final class ViewerController: NSViewController, FilmstripDelegate {
 
     /// 冷启动时窗口布局可能未完成，先记下要定位的图，布局完成后兜底滚动
     private var pendingScrollIndex: Int?
+    /// 新图库载入后只自动贴合一次窗口
+    private var pendingWindowFit = false
 
     private func setImages(_ list: [URL], startAt index: Int) {
         urls = list
@@ -1306,6 +1314,7 @@ final class ViewerController: NSViewController, FilmstripDelegate {
         compareIndex = -1
         showImage(at: index)
         pendingScrollIndex = index
+        pendingWindowFit = true
         if compareOn, urls.count > 1 {
             compareIndex = index + 1 < urls.count ? index + 1 : max(0, index - 1)
             comparePicker.selectItem(at: compareIndex)
@@ -1373,6 +1382,47 @@ final class ViewerController: NSViewController, FilmstripDelegate {
         lines.append("版本 Photo Lens \(Self.appVersion)")
         infoText.string = lines.joined(separator: "\n")
         if !infoPanel.isHidden { viewDidLayout() }
+        if pendingWindowFit {
+            pendingWindowFit = false
+            fitWindowToImage()
+        }
+    }
+
+    /// 打开新图库时，像 macOS 预览那样让窗口按图片比例调整一次；
+    /// 只在新图库载入时执行，切换图片不调整，避免窗口来回跳动
+    private func fitWindowToImage() {
+        guard !fillWindow, let size = canvas.imageLogicalSize,
+              size.width > 0, size.height > 0,
+              let window = view.window,
+              let screen = window.screen ?? NSScreen.main else { return }
+
+        let padding: CGFloat = 24 * 2
+        var desiredWidth = size.width + padding + (stripVisible ? Self.stripPanelWidth : 0)
+        var desiredHeight = size.height + padding + Self.topBarHeight + Self.bottomBarHeight
+
+        // 超出屏幕时等比收缩，避免窗口跑到屏幕外
+        let visible = screen.visibleFrame
+        let factor = min(1, visible.width * 0.94 / desiredWidth, visible.height * 0.92 / desiredHeight)
+        desiredWidth *= factor
+        desiredHeight *= factor
+
+        let contentWidth = max(760, desiredWidth)
+        let contentHeight = max(520, desiredHeight)
+        guard abs(window.contentLayoutRect.width - contentWidth) > 2
+                || abs(window.contentLayoutRect.height - contentHeight) > 2 else { return }
+
+        let center = NSPoint(x: window.frame.midX, y: window.frame.midY)
+        window.setContentSize(NSSize(width: contentWidth, height: contentHeight))
+        window.setFrameOrigin(NSPoint(x: center.x - window.frame.width / 2,
+                                      y: center.y - window.frame.height / 2))
+
+        // 调整后若超出可视区，拉回屏幕内
+        var frame = window.frame
+        frame.origin.x = min(max(frame.origin.x, visible.minX),
+                             visible.maxX - frame.width)
+        frame.origin.y = min(max(frame.origin.y, visible.minY),
+                             visible.maxY - frame.height)
+        window.setFrame(frame, display: true)
     }
 
     /// 预解码前后各一张，翻图时直接从缓存取，避免等待

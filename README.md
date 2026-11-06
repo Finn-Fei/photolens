@@ -5,11 +5,11 @@
 [![Platform](https://img.shields.io/badge/macOS-13%2B-silver)](https://support.apple.com/HT201232)
 [![Architecture](https://img.shields.io/badge/Apple%20Silicon%20%2B%20Intel-ARM64%20%2F%20X86_64-black)](#)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-PhotoLens--1.3-green.svg)](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.3)
+[![Release](https://img.shields.io/badge/release-PhotoLens--1.4-green.svg)](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.4)
 
 一个用 Swift 从零写的 macOS 图片查看器，专治「系统预览用不顺手」。没有花里胡哨的功能，就是把看图这件事做对：滚轮对准你鼠标指的那个点缩放、按住左键拖动平移、左右并排对比两张图、按规则给画质打分。
 
-**快速下载 → [Releases](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.3)**
+**快速下载 → [Releases](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.4)**
 
 ![界面截图](docs/screenshot.png)
 
@@ -49,11 +49,22 @@
 - **右键菜单**：复制图片、复制文件路径、在访达中复制文件、另存为 JPEG / PNG、打开文件所在位置
 - **100% 真实像素**：按屏幕 backingScale 换算，100% 时 1 个图像像素 = 1 个物理像素
 - **性能**：NSCache 图片缓存 + 前后邻图后台预取，翻图无需等待；缩略图独立缓存且有上限
+- **窗口贴合图片比例**：打开新图库时窗口按图片长宽比自动收放（类似系统预览），方图不再左右留大片黑边；切换图片不调整窗口，避免来回跳动
 - **会话恢复**：重新打开软件自动回到上次浏览的文件夹，并定位到上次正在看的那张图
 
 ## 📝 更新记录
 
-版本号遵循软件正式名称，形如 `PhotoLens-1.3`。完整版本演进见 [CHANGELOG.md](CHANGELOG.md)，以下是最新条目。
+版本号遵循软件正式名称，形如 `PhotoLens-1.4`。完整版本演进见 [CHANGELOG.md](CHANGELOG.md)，以下是最新条目。
+
+### PhotoLens-1.4 — 2026-11-06
+
+**新增**
+- **窗口贴合图片比例**：打开文件夹或图片时，按图片长宽比调整窗口尺寸（含工具栏、底栏、列表栏占位），图片四周只留 24pt 内边距，接近系统预览的行为
+- 窗口按屏幕可用区域 94% × 92% 封顶，并保持原中心点、夹取在屏幕内
+
+**说明**
+- 只在新图库载入时贴合一次；切换图片、旋转、缩放都不再改窗口尺寸
+- 「填满」模式下不调整窗口；极小图受最小窗口 760×540 限制仍会有边
 
 ### PhotoLens-1.3 — 2026-11-06
 
@@ -194,7 +205,7 @@
 
 ## 🚀 安装
 
-1. 下载 [Releases](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.0) 里的 `PhotoLens-1.0-universal.zip`
+1. 下载 [Releases](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.4) 里的 `PhotoLens-1.4-universal.zip`
 2. 解压，把 `PhotoLens.app` 拖进「应用程序」
 3. **首次打开请右键 → 打开**（本程序没有 Apple 开发者签名，直接双击会被 Gatekeeper 拦下）
 
@@ -217,7 +228,7 @@ xattr -dr com.apple.quarantine /Applications/PhotoLens.app
 
 ## 🧪 运行单元测试
 
-34 项断言覆盖缩放/平移/夹紧数学、Retina 像素语义、元信息、缩略图上限、画质评分、另存写盘、六种排序规则：
+44 项断言覆盖缩放/平移/夹紧数学、Retina 像素语义、元信息、缩略图上限、画质评分、另存写盘、六种排序规则、文件夹分组、填满缩放：
 
 ```bash
 xcrun swiftc -swift-version 5 -target arm64-apple-macos13.0 \
