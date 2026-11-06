@@ -109,6 +109,32 @@ enum PhotoCore {
         }
     }
 
+    /// 一组同文件夹的图片；indexes 指向传入扁平数组的位置，组内顺序继承数组当前顺序
+    struct PhotoGroup {
+        let folderPath: String
+        let name: String
+        let indexes: [Int]
+    }
+
+    /// 按父目录把扁平列表分组：组顺序按文件夹路径自然排序，组内保持数组原有的排序结果
+    static func groupImages(_ urls: [URL]) -> [PhotoGroup] {
+        var firstSeen: [String] = []
+        var buckets: [String: [Int]] = [:]
+        for (index, url) in urls.enumerated() {
+            let key = url.deletingLastPathComponent().standardizedFileURL.path
+            if buckets[key] == nil { firstSeen.append(key); buckets[key] = [] }
+            buckets[key]?.append(index)
+        }
+        let sortedKeys = firstSeen.sorted {
+            $0.compare($1, options: [.numeric, .caseInsensitive, .diacriticInsensitive]) == .orderedAscending
+        }
+        return sortedKeys.map { key in
+            PhotoGroup(folderPath: key,
+                       name: URL(fileURLWithPath: key).lastPathComponent,
+                       indexes: buckets[key] ?? [])
+        }
+    }
+
     /// 加载图片并按 EXIF 方向摆正；size 归一化为「1 点 = 1/backingScale 像素」，并附带画质评分
     static func loadDisplayImage(_ url: URL, backingScale: CGFloat) -> LoadedImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),

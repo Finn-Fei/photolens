@@ -158,74 +158,159 @@ final class GlassArrowButton: NSVisualEffectView {
 
 protocol FilmstripDelegate: AnyObject {
     func filmstrip(_ strip: FilmstripView, didSelect index: Int)
+    func filmstrip(_ strip: FilmstripView, didToggleGroup path: String)
+}
+
+/// 列表行：要么是分组标题，要么是一张图片（值为扁平 urls 的索引）
+enum FilmstripEntry {
+    case header(path: String, title: String, count: Int, collapsed: Bool)
+    case photo(Int)
 }
 
 final class FilmstripView: NSView, NSDraggingSource {
     weak var delegate: FilmstripDelegate?
     var urls: [URL] = [] {
         didSet {
-            needsDisplay = true
             store.prefetch(urls.prefix(24))
+            relayout()
         }
+    }
+    /// 分组模式下的行模型；nil 表示扁平列表，行为与早期版本完全一致
+    var entries: [FilmstripEntry]? {
+        didSet { relayout() }
     }
     var selectedIndex: Int = -1 { didSet { needsDisplay = true } }
 
     private let store = ThumbnailStore()
     private let inset: CGFloat = 10
     private let itemHeight: CGFloat = 92
+    private let headerHeight: CGFloat = 24
     private let spacing: CGFloat = 10
     /// 按下时只记位置，拖动超过阈值才开始拖并取消选中
     private var pressIndex = -1
+    private var pressHeader: String?
     private var pressPoint: NSPoint = .zero
     private let dragThreshold: CGFloat = 4
     private var draggingSession: NSDraggingSession?
+    private var rows: [FilmstripEntry] = []
+    private var rowOffsets: [CGFloat] = []
+    private var contentHeight: CGFloat = 0
 
     override var isFlipped: Bool { true }
 
-    func requiredHeight() -> CGFloat {
-        guard !urls.isEmpty else { return 0 }
-        return inset * 2 + CGFloat(urls.count) * (itemHeight + spacing) - spacing
+    /// 重排行布局：分组开启时按 entries，否则全部图片平铺
+    private func relayout() {
+        rows = entries ?? urls.indices.map { .photo($0) }
+        rowOffsets = []
+        var y = inset
+        for row in rows {
+            rowOffsets.append(y)
+            y += rowHeight(row) + spacing
+        }
+        contentHeight = rows.isEmpty ? 0 : y - spacing + inset
+        needsDisplay = true
     }
 
-    func itemRect(at index: Int) -> NSRect {
-        NSRect(x: inset, y: inset + CGFloat(index) * (itemHeight + spacing),
-               width: bounds.width - inset * 2, height: itemHeight)
+    private func rowHeight(_ row: FilmstripEntry) -> CGFloat {
+        switch row {
+        case .header: return headerHeight
+        case .photo: return itemHeight
+        }
+    }
+
+    func requiredHeight() -> CGFloat { contentHeight }
+
+    private func rowRect(at row: Int) -> NSRect {
+        NSRect(x: inset, y: rowOffsets[row], width: bounds.width - inset * 2,
+               height: rowHeight(rows[row]))
+    }
+
+    private func rowIndex(at point: NSPoint) -> Int? {
+        for (index, top) in rowOffsets.enumerated()
+        where point.y >= top && point.y < top + rowHeight(rows[index]) {
+            return index
+        }
+        return nil
+    }
+
+    /// 扁平索引对应的可见行矩形；所在组被折叠时返回 .zero
+    private func photoRect(flatIndex: Int) -> NSRect {
+        guard let row = rows.firstIndex(where: {
+            if case .photo(let index) = $0 { return index == flatIndex }
+            return false
+        }) else { return .zero }
+        return rowRect(at: row)
     }
 
     override func draw(_ dirtyRect: NSRect) {
         NSColor(calibratedWhite: 0.075, alpha: 1).setFill()
         dirtyRect.fill()
 
-        for index in urls.indices {
-            let rect = itemRect(at: index)
-            if !rect.intersects(dirtyRect) { continue }
-
-            let isSelected = index == selectedIndex
-            let card = rect.insetBy(dx: 0, dy: 0.5)
-            let path = NSBezierPath(roundedRect: card, xRadius: 8, yRadius: 8)
-            (isSelected ? NSColor(calibratedRed: 0.31, green: 0.55, blue: 0.98, alpha: 0.20)
-                        : NSColor(calibratedWhite: 0.13, alpha: 1)).setFill()
-            path.fill()
-
-            let thumb = store.image(for: urls[index]) { [weak self] in
-                self?.needsDisplay = true
+        for (row, entry) in rows.enumerated() {
+            let rect = rowRect(at: row)
+            guard rect.intersects(dirtyRect) else { continue }
+            switch entry {
+            case .header(_, let title, let count, let collapsed):
+                drawHeader(rect, title: title, count: count, collapsed: collapsed)
+            case .photo(let flatIndex):
+                drawPhoto(rect, flatIndex: flatIndex)
             }
-            if let thumb {
-                let box = card.insetBy(dx: 4, dy: 4)
-                let target = aspectFit(of: thumb.size, in: box)
-                thumb.draw(in: target, from: .zero, operation: .sourceOver,
-                           fraction: 1, respectFlipped: true, hints: [
-                            .interpolation: NSImageInterpolation.high.rawValue
-                           ])
-            }
+        }
+    }
 
-            if isSelected {
-                NSColor(calibratedRed: 0.36, green: 0.60, blue: 1.0, alpha: 1).setStroke()
-                let border = NSBezierPath(roundedRect: card.insetBy(dx: 2, dy: 2.5),
-                                          xRadius: 7, yRadius: 7)
-                border.lineWidth = 2
-                border.stroke()
-            }
+    /// 组标题：折叠三角 + 「文件夹名 · 数量」，底部一条细分隔线
+    private func drawHeader(_ rect: NSRect, title: String, count: Int, collapsed: Bool) {
+        let dim = NSColor(calibratedWhite: 0.58, alpha: 1)
+        let triangle = collapsed ? "▸" : "▾"
+        (triangle as NSString).draw(
+            at: NSPoint(x: rect.minX + 4, y: rect.minY + 5),
+            withAttributes: [.font: NSFont.systemFont(ofSize: 9, weight: .bold),
+                             .foregroundColor: dim])
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byTruncatingMiddle
+        let text = "\(title) · \(count)"
+        (text as NSString).draw(
+            with: NSRect(x: rect.minX + 16, y: rect.minY + 4,
+                         width: rect.width - 20, height: rect.height - 6),
+            options: [.usesLineFragmentOrigin],
+            attributes: [.font: NSFont.systemFont(ofSize: 10, weight: .medium),
+                         .foregroundColor: dim,
+                         .paragraphStyle: paragraph],
+            context: nil)
+
+        NSColor(calibratedWhite: 1, alpha: 0.08).setFill()
+        NSRect(x: rect.minX + 2, y: rect.maxY - 0.5, width: rect.width - 4, height: 1).fill()
+    }
+
+    private func drawPhoto(_ rect: NSRect, flatIndex: Int) {
+        guard urls.indices.contains(flatIndex) else { return }
+
+        let isSelected = flatIndex == selectedIndex
+        let card = rect.insetBy(dx: 0, dy: 0.5)
+        let path = NSBezierPath(roundedRect: card, xRadius: 8, yRadius: 8)
+        (isSelected ? NSColor(calibratedRed: 0.31, green: 0.55, blue: 0.98, alpha: 0.20)
+                    : NSColor(calibratedWhite: 0.13, alpha: 1)).setFill()
+        path.fill()
+
+        let thumb = store.image(for: urls[flatIndex]) { [weak self] in
+            self?.needsDisplay = true
+        }
+        if let thumb {
+            let box = card.insetBy(dx: 4, dy: 4)
+            let target = aspectFit(of: thumb.size, in: box)
+            thumb.draw(in: target, from: .zero, operation: .sourceOver,
+                       fraction: 1, respectFlipped: true, hints: [
+                        .interpolation: NSImageInterpolation.high.rawValue
+                       ])
+        }
+
+        if isSelected {
+            NSColor(calibratedRed: 0.36, green: 0.60, blue: 1.0, alpha: 1).setStroke()
+            let border = NSBezierPath(roundedRect: card.insetBy(dx: 2, dy: 2.5),
+                                      xRadius: 7, yRadius: 7)
+            border.lineWidth = 2
+            border.stroke()
         }
     }
 
@@ -240,13 +325,17 @@ final class FilmstripView: NSView, NSDraggingSource {
 
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
-        let index = Int((point.y - inset) / (itemHeight + spacing))
-        guard urls.indices.contains(index) else {
-            pressIndex = -1
-            return
+        pressIndex = -1
+        pressHeader = nil
+        guard let row = rowIndex(at: point) else { return }
+        switch rows[row] {
+        case .header(let path, _, _, _):
+            // 组头只参与点击折叠，不进入拖拽、不触发选中
+            pressHeader = path
+        case .photo(let flatIndex):
+            // 只记录按下位置，不立刻触发选中，给拖拽留下尝试空间
+            pressIndex = flatIndex
         }
-        // 只记录按下位置，不立刻触发选中，给拖拽留下尝试空间
-        pressIndex = index
         pressPoint = point
     }
 
@@ -264,19 +353,28 @@ final class FilmstripView: NSView, NSDraggingSource {
             self?.needsDisplay = true
         }) ?? placeholderDragImage()
         let item = NSDraggingItem(pasteboardWriter: url as NSURL)
-        item.setDraggingFrame(itemRect(at: pressIndex), contents: draggingImage)
+        item.setDraggingFrame(photoRect(flatIndex: pressIndex), contents: draggingImage)
         let session = beginDraggingSession(with: [item], event: event, source: self)
         session.animatesToStartingPositionsOnCancelOrFail = true
         draggingSession = session
     }
 
     override func mouseUp(with event: NSEvent) {
-        // 没有进入拖拽会话，且按下了有效的条目：算点击
-        if draggingSession == nil, pressIndex >= 0,
-           urls.indices.contains(pressIndex) {
-            delegate?.filmstrip(self, didSelect: pressIndex)
+        if draggingSession == nil {
+            if let header = pressHeader {
+                // 点在组头上：折叠/展开该组，不触发选中
+                let point = convert(event.locationInWindow, from: nil)
+                if let row = rowIndex(at: point),
+                   case .header(let path, _, _, _) = rows[row], path == header {
+                    delegate?.filmstrip(self, didToggleGroup: header)
+                }
+            } else if pressIndex >= 0, urls.indices.contains(pressIndex) {
+                // 没有进入拖拽会话，且按下了有效的条目：算点击
+                delegate?.filmstrip(self, didSelect: pressIndex)
+            }
         }
         pressIndex = -1
+        pressHeader = nil
         draggingSession = nil
     }
 
@@ -286,6 +384,7 @@ final class FilmstripView: NSView, NSDraggingSource {
         draggingSession = nil
         // 拖拽已经发生过，后续即使收到 mouseUp 也不能再算点击
         pressIndex = -1
+        pressHeader = nil
     }
 
     /// 缩略图还没生成时也要能拖，否则首次拖出会静默失败
@@ -306,7 +405,10 @@ final class FilmstripView: NSView, NSDraggingSource {
 
     func scrollToVisible(index: Int) {
         guard urls.indices.contains(index), let scroll = enclosingScrollView else { return }
-        scroll.contentView.scrollToVisible(itemRect(at: index))
+        let rect = photoRect(flatIndex: index)
+        // 所在组被折叠时 rect 为 .zero，直接跳过，不强行滚动
+        guard rect != .zero else { return }
+        scroll.contentView.scrollToVisible(rect)
     }
 
     func draggingSession(_ session: NSDraggingSession,
@@ -749,6 +851,8 @@ final class ViewerController: NSViewController, FilmstripDelegate {
         button.controlSize = .small
         return button
     }()
+    private lazy var groupToggle = makeButton("分组", action: #selector(toggleGrouping(_:)),
+                                              tip: "按文件夹分组显示列表，点组标题可折叠")
     private let infoPanel = NSVisualEffectView()
     private let infoText = NSTextView()
 
@@ -776,6 +880,10 @@ final class ViewerController: NSViewController, FilmstripDelegate {
     private var currentSort: PhotoCore.PhotoSort =
         PhotoCore.PhotoSort(rawValue: UserDefaults.standard.string(forKey: "sortRule") ?? "")
         ?? .nameAscending
+    /// 分组开关与每组的折叠状态，都持久化，重启后恢复
+    private var groupByFolder = UserDefaults.standard.bool(forKey: "groupByFolder")
+    private var collapsedGroups: Set<String> =
+        Set(UserDefaults.standard.stringArray(forKey: "collapsedGroups") ?? [])
 
     override func loadView() {
         let root = NSView(frame: NSRect(x: 0, y: 0, width: 1180, height: 860))
@@ -790,6 +898,8 @@ final class ViewerController: NSViewController, FilmstripDelegate {
         stripVisible = UserDefaults.standard.object(forKey: "showFilmstrip") as? Bool ?? true
         stripToggle.setButtonType(.toggle)
         stripToggle.state = stripVisible ? .on : .off
+        groupToggle.setButtonType(.toggle)
+        groupToggle.state = groupByFolder ? .on : .off
 
         buildTopBar()
         buildBottomBar()
@@ -805,10 +915,23 @@ final class ViewerController: NSViewController, FilmstripDelegate {
         super.viewDidAppear()
         backingScale = view.window?.backingScaleFactor ?? backingScale
         view.window?.makeFirstResponder(canvas)
+        // 启动恢复：上次的文件夹 + 上次看到的那张图
         if urls.isEmpty,
            let last = UserDefaults.standard.string(forKey: "lastFolder"),
            FileManager.default.fileExists(atPath: last) {
-            loadFolder(URL(fileURLWithPath: last))
+            let list = PhotoCore.collectImages(in: URL(fileURLWithPath: last), sort: currentSort)
+            guard !list.isEmpty else { return }
+            var start = 0
+            if let lastImage = UserDefaults.standard.string(forKey: "lastImage") {
+                // /tmp 这类软链路径在收集时会被解析成 /private/tmp，比较前两边都先解析符号链接
+                let target = URL(fileURLWithPath: lastImage).resolvingSymlinksInPath().path
+                if let index = list.firstIndex(where: {
+                    $0.resolvingSymlinksInPath().path == target
+                }) {
+                    start = index
+                }
+            }
+            setImages(list, startAt: start)
         }
     }
 
@@ -892,6 +1015,7 @@ final class ViewerController: NSViewController, FilmstripDelegate {
         let stack = NSStackView(views: [
             stripToggle,
             sortButton,
+            groupToggle,
             makeButton("打开文件夹", action: #selector(chooseFolder)),
             makeButton("打开图片", action: #selector(chooseFiles)),
             spacer,
@@ -1129,7 +1253,7 @@ final class ViewerController: NSViewController, FilmstripDelegate {
     private func setImages(_ list: [URL], startAt index: Int) {
         urls = list
         strip.urls = list
-        strip.frame = NSRect(x: 0, y: 0, width: stripScroll.frame.width, height: strip.requiredHeight())
+        rebuildStripEntries()
 
         comparePicker.removeAllItems()
         comparePicker.addItems(withTitles: list.map { $0.lastPathComponent })
@@ -1151,6 +1275,7 @@ final class ViewerController: NSViewController, FilmstripDelegate {
         strip.scrollToVisible(index: index)
 
         let url = urls[index]
+        UserDefaults.standard.set(url.path, forKey: "lastImage")
         canvas.currentURL = url
         nameLabel.stringValue = url.lastPathComponent
         indexLabel.stringValue = "\(index + 1) / \(urls.count)"
@@ -1400,6 +1525,33 @@ final class ViewerController: NSViewController, FilmstripDelegate {
         viewDidLayout()
     }
 
+    @objc private func toggleGrouping(_ sender: NSButton) {
+        groupByFolder = sender.state == .on
+        UserDefaults.standard.set(groupByFolder, forKey: "groupByFolder")
+        rebuildStripEntries()
+    }
+
+    /// 按当前分组开关重建列表行模型，并重设列表文档高度
+    private func rebuildStripEntries() {
+        if groupByFolder, !urls.isEmpty {
+            var entries: [FilmstripEntry] = []
+            for group in PhotoCore.groupImages(urls) {
+                let collapsed = collapsedGroups.contains(group.folderPath)
+                entries.append(.header(path: group.folderPath, title: group.name,
+                                       count: group.indexes.count, collapsed: collapsed))
+                if !collapsed {
+                    entries.append(contentsOf: group.indexes.map { .photo($0) })
+                }
+            }
+            strip.entries = entries
+        } else {
+            // 关闭分组：回到扁平列表，行为与早期版本一致
+            strip.entries = nil
+        }
+        strip.frame = NSRect(x: 0, y: 0, width: stripScroll.frame.width,
+                             height: strip.requiredHeight())
+    }
+
     @objc func fitWindow() { canvas.fitToWindow() }
 
     @objc func actualSize() { canvas.setActualSize() }
@@ -1437,6 +1589,16 @@ final class ViewerController: NSViewController, FilmstripDelegate {
 
     func filmstrip(_ strip: FilmstripView, didSelect index: Int) {
         showImage(at: index)
+    }
+
+    func filmstrip(_ strip: FilmstripView, didToggleGroup path: String) {
+        if collapsedGroups.contains(path) {
+            collapsedGroups.remove(path)
+        } else {
+            collapsedGroups.insert(path)
+        }
+        UserDefaults.standard.set(Array(collapsedGroups), forKey: "collapsedGroups")
+        rebuildStripEntries()
     }
 
     // MARK: 键盘

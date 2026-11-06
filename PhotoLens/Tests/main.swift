@@ -255,5 +255,28 @@ check("文件大小大到小", bySize.first == largeURL,
 check("排序规则覆盖六种", PhotoCore.PhotoSort.allCases.count == 6)
 try? FileManager.default.removeItem(at: sortDir)
 
+// MARK: 11. 按文件夹分组
+
+let groupedInput = [
+    URL(fileURLWithPath: "/tmp/root/2.jpg"),
+    URL(fileURLWithPath: "/tmp/root/1.jpg"),
+    URL(fileURLWithPath: "/tmp/root/sub/b.jpg"),
+    URL(fileURLWithPath: "/tmp/root/sub/a.jpg")
+]
+let groups = PhotoCore.groupImages(groupedInput)
+check("分组数量正确", groups.count == 2, "得到 \(groups.count)")
+check("组按文件夹路径排序", groups.first?.name == "root" && groups.last?.name == "sub",
+      groups.map { $0.name }.joined(separator: ","))
+check("组内保持输入顺序", groups.first?.indexes == [0, 1],
+      "得到 \(groups.first?.indexes ?? [])")
+check("第二组索引正确", groups.last?.indexes == [2, 3],
+      "得到 \(groups.last?.indexes ?? [])")
+check("组路径是父目录", groups.first?.folderPath == "/tmp/root",
+      "得到 \(groups.first?.folderPath ?? "")")
+
+let singleGroup = PhotoCore.groupImages([URL(fileURLWithPath: "/tmp/only/x.jpg")])
+check("单文件夹只有一组", singleGroup.count == 1 && singleGroup.first?.indexes == [0])
+check("空数组没有组", PhotoCore.groupImages([]).isEmpty)
+
 print(failures == 0 ? "\n全部通过" : "\n失败 \(failures) 项")
 exit(failures == 0 ? 0 : 1)

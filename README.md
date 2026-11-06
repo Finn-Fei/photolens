@@ -5,11 +5,11 @@
 [![Platform](https://img.shields.io/badge/macOS-13%2B-silver)](https://support.apple.com/HT201232)
 [![Architecture](https://img.shields.io/badge/Apple%20Silicon%20%2B%20Intel-ARM64%20%2F%20X86_64-black)](#)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-PhotoLens--1.0-green.svg)](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.0)
+[![Release](https://img.shields.io/badge/release-PhotoLens--1.1-green.svg)](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.1)
 
 一个用 Swift 从零写的 macOS 图片查看器，专治「系统预览用不顺手」。没有花里胡哨的功能，就是把看图这件事做对：滚轮对准你鼠标指的那个点缩放、按住左键拖动平移、左右并排对比两张图、按规则给画质打分。
 
-**快速下载 → [Releases](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.0)**
+**快速下载 → [Releases](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.1)**
 
 ![界面截图](docs/screenshot.png)
 
@@ -40,7 +40,7 @@
 - **指针为中心的缩放**：滚轮 / 触控板双指滚动，缩放时鼠标下的那个点保持不动；捏合手势同样支持
 - **拖动平移**：放大后按住左键拖拽；未放大时不做无意义拖动
 - **左右玻璃箭头**：主视图两侧半透明按钮，点击切换上一张/下一张
-- **左侧缩略图列表**：可开关（`L`），异步生成缩略图，支持六种排序（名称、修改时间、文件大小，各双向），记忆上次选择
+- **左侧缩略图列表**：可开关（`L`），异步生成缩略图，支持六种排序（名称、修改时间、文件大小，各双向），记忆上次选择；含子文件夹时可按文件夹分组显示，组标题可折叠
 - **并排对比**：点「对比」进入双栏模式，下拉框任选一张；也可以直接从左侧列表拖一张到右侧对比栏更换对比图（列表外的图片同样可以直接拖入）
 - **拖拽打开**：把图片或文件夹拖进窗口即可查看；拖拽位移超过 4pt 才算拖拽，不会误触发选中
 - **放大镜**：按住 `Z` 跟随鼠标 2 倍放大，看细节用
@@ -49,10 +49,20 @@
 - **右键菜单**：复制图片、复制文件路径、在访达中复制文件、另存为 JPEG / PNG、打开文件所在位置
 - **100% 真实像素**：按屏幕 backingScale 换算，100% 时 1 个图像像素 = 1 个物理像素
 - **性能**：NSCache 图片缓存 + 前后邻图后台预取，翻图无需等待；缩略图独立缓存且有上限
+- **会话恢复**：重新打开软件自动回到上次浏览的文件夹，并定位到上次正在看的那张图
 
 ## 📝 更新记录
 
-版本号遵循软件正式名称，形如 `PhotoLens-1.0`。完整版本演进见 [CHANGELOG.md](CHANGELOG.md)，以下是最新一条。
+版本号遵循软件正式名称，形如 `PhotoLens-1.1`。完整版本演进见 [CHANGELOG.md](CHANGELOG.md)，以下是最新一条。
+
+### PhotoLens-1.1 — 2026-11-06
+
+**新增**
+- 列表支持**按文件夹分组显示**：顶栏「分组」按钮切换（默认关闭），组标题显示「文件夹名 · 数量」，点击组标题可折叠/展开该组，每组的折叠状态单独记忆，重启保留
+- **会话恢复升级**：除恢复上次打开的文件夹外，启动后自动定位到上次正在看的那张图
+
+**修复**
+- 恢复上次选中图片时路径比较未解析符号链接（`/tmp` 等软链路径下的图片永远匹配失败，总是回到列表第一张）
 
 ### PhotoLens-1.0 — 2026-11-06（首个正式发布版）
 
