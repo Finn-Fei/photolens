@@ -409,7 +409,8 @@ final class FilmstripView: NSView, NSDraggingSource {
         let rect = photoRect(flatIndex: index)
         // 所在组被折叠时 rect 为 .zero，直接跳过，不强行滚动
         guard rect != .zero else { return }
-        scroll.contentView.scrollToVisible(rect)
+        // 向上多露 28pt：组首图定位时组标题（24pt）也能进入视野
+        scroll.contentView.scrollToVisible(rect.insetBy(dx: 0, dy: -28))
     }
 
     func draggingSession(_ session: NSDraggingSession,
@@ -854,6 +855,9 @@ final class ViewerController: NSViewController, FilmstripDelegate {
     }()
     private lazy var groupToggle = makeButton("分组", action: #selector(toggleGrouping(_:)),
                                               tip: "按文件夹分组显示列表，点组标题可折叠")
+    /// 一键展开/折叠所有分组，仅在分组模式下可用
+    private lazy var collapseAllToggle = makeButton("折叠全部", action: #selector(toggleCollapseAll(_:)),
+                                                    tip: "展开 / 折叠所有分组")
     private let infoPanel = NSVisualEffectView()
     private let infoText = NSTextView()
 
@@ -903,6 +907,7 @@ final class ViewerController: NSViewController, FilmstripDelegate {
         stripToggle.state = stripVisible ? .on : .off
         groupToggle.setButtonType(.toggle)
         groupToggle.state = groupByFolder ? .on : .off
+        collapseAllToggle.isEnabled = groupByFolder
 
         buildTopBar()
         buildBottomBar()
@@ -976,6 +981,12 @@ final class ViewerController: NSViewController, FilmstripDelegate {
             strip.frame = NSRect(x: 0, y: 0, width: stripWidth, height: strip.requiredHeight())
         }
 
+        // 冷启动时 setImages 可能先于布局完成，滚动定位在这里兜底执行
+        if let scrollIndex = pendingScrollIndex {
+            pendingScrollIndex = nil
+            strip.scrollToVisible(index: scrollIndex)
+        }
+
         guard !infoPanel.isHidden else { return }
         let infoWidth: CGFloat = min(300, max(200, contentWidth - 40))
         let innerWidth = infoWidth - 28
@@ -1019,6 +1030,7 @@ final class ViewerController: NSViewController, FilmstripDelegate {
             stripToggle,
             sortButton,
             groupToggle,
+            collapseAllToggle,
             makeButton("打开文件夹", action: #selector(chooseFolder)),
             makeButton("打开图片", action: #selector(chooseFiles)),
             spacer,
@@ -1253,6 +1265,9 @@ final class ViewerController: NSViewController, FilmstripDelegate {
         loadFiles(items)
     }
 
+    /// 冷启动时窗口布局可能未完成，先记下要定位的图，布局完成后兜底滚动
+    private var pendingScrollIndex: Int?
+
     private func setImages(_ list: [URL], startAt index: Int) {
         urls = list
         strip.urls = list
@@ -1262,6 +1277,7 @@ final class ViewerController: NSViewController, FilmstripDelegate {
         comparePicker.addItems(withTitles: list.map { $0.lastPathComponent })
         compareIndex = -1
         showImage(at: index)
+        pendingScrollIndex = index
         if compareOn, urls.count > 1 {
             compareIndex = index + 1 < urls.count ? index + 1 : max(0, index - 1)
             comparePicker.selectItem(at: compareIndex)
@@ -1532,7 +1548,23 @@ final class ViewerController: NSViewController, FilmstripDelegate {
     @objc private func toggleGrouping(_ sender: NSButton) {
         groupByFolder = sender.state == .on
         UserDefaults.standard.set(groupByFolder, forKey: "groupByFolder")
+        collapseAllToggle.isEnabled = groupByFolder
         rebuildStripEntries()
+    }
+
+    /// 一键全部展开/折叠：全折叠了就展开，否则全部折叠
+    @objc private func toggleCollapseAll(_ sender: NSButton) {
+        guard groupByFolder else { return }
+        let allPaths = Set(PhotoCore.groupImages(urls).map { $0.folderPath })
+        if collapsedGroups.isSuperset(of: allPaths) {
+            collapsedGroups.subtract(allPaths)
+        } else {
+            collapsedGroups.formUnion(allPaths)
+        }
+        UserDefaults.standard.set(Array(collapsedGroups), forKey: "collapsedGroups")
+        rebuildStripEntries()
+        strip.selectedIndex = currentIndex
+        strip.scrollToVisible(index: currentIndex)
     }
 
     /// 按当前分组开关重建列表行模型，并重设列表文档高度
