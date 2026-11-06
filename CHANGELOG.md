@@ -63,3 +63,43 @@
   - 同图保护仅在主图自动切换时生效
 - 拖拽结束后主动清空按下索引，防止后续 `mouseUp` 误触发
 - **列表排序按钮**：6 种规则（名称 A→Z/Z→A、修改时间新→旧/旧→新、文件大小大→小/小→大），UserDefaults 持久化
+
+### v0.6 — 代码审查与缺陷修复
+代码审查阶段系统性检查画布、控制器、全局键盘监听，发现并修复：
+- 单图时点「对比」会把主图清成一句提示（`canvas.showMessage` 清空当前画面 → 改为底部临时提示条，保持画面不变）
+- 空文件夹打开时同样清空画面（同上处理）
+- 从列表外拖图进对比栏后，下拉框仍高亮一个并不对应的旧条目（载入外部图片时 `comparePicker.select(nil)` 清空选中）
+- 列表拖拽结束后 mouseUp 可能误触发选中（拖拽会话结束回调里显式清除 `pressIndex = -1`）
+- 清理死代码：未被读取的 `ByteStats` 字段、从未触发的 `QualityReport.detailLine` 访问路径
+
+### v0.7 — 缩略图回调丢失根因修复
+用户报告：打开软件，列表里的卡片都在，但**卡片内缩略图内容是空的**；随便点击任意一张后，**整列缩略图同时出现**。
+
+根因定位：
+- 软件启动时列表 setter 调用 `store.prefetch(urls.prefix(24))`，后台解码前 24 张（空回调）
+- 紧接着 `draw(_:)` 也要为每张图注册一次回调做重绘
+- 原始 `ThumbnailStore.pending` 是一个 `Set<URL>`，只记录「这个 URL 是否已在处理中」——预取请求先登记成功，绘制请求随后到达却被判定为「已在处理中」，**回调被直接丢弃**
+- 后台解码完成后只触发了预取那次请求的空回调，绘制那次没人重绘，于是列表停在空卡片状态
+- 用户点一下卡片 → 选中态变化触发 `needsDisplay` → 此时缓存已有图 → 整列一起显示
+
+修复：
+- `pending` 从 `Set<URL>` 改为 `[URL: [() -> Void]]` 字典
+- 同一个 URL 的所有回调方（预取、绘制、滚动追加）都会登记
+- 解码完成后一次性通知全部等待者
+- 新增 `failed` 集合，确认解码失败的图片只重绘一次，不无限重试
+
+### v0.8 — 发布工程、单元测试与通用二进制
+从「开发调试」转向「可分发」：
+- **通用二进制构建链**：新增 `build.sh`，分别编译 arm64 和 x86_64，`lipo` 合成，图标由 `PhotoLens/make_icon.swift` 自动生成，最后 ad-hoc 签名
+- **Info.plist 规范化**：版本号 `1.0`、Bundle ID `local.photolens.viewer`、最小系统 macOS 13.0
+- **单元测试覆盖到 34 项**：ViewTransform fitScale、锚点缩放、缩放上下限夹紧、小图不平移、平移累加与夹紧、旋转、100% Retina 像素语义、像素尺寸换算、元信息首行、路径显示、缩略图缓存上限、画质评分（全黑/纯灰/棋盘/大图）、另存 JPEG/PNG 写盘回读、六种排序规则
+- **快照验证机制**：环境变量 `PHOTOLENS_SNAPSHOT=<path>` 让 AppDelegate 将窗口内容离屏渲染为 PNG 后退出——用于回归测试时对比布局是否正确
+- 清理 `.build/` 中间产物、临时 debug print 语句，保持构建零告警
+
+### v0.9 — 开源仓库准备
+- **源码仓库**：git init、README.md（初版：功能清单 + 快捷键 + 构建说明 + 目录结构）、MIT LICENSE、.gitignore（排除 `.build/`、`PhotoLens.app/`、`dist/`）
+- **项目截图**：用中性渐变图生成脚本产出 3 张无版权测试图，通过快照机制截取软件主界面作为 README 配图
+- **图标生成脚本独立化**：`make_icon.swift` 从调试逻辑中抽离，单独构建 `AppIcon.iconset` → `iconutil` 生成 `.icns`
+- **发布包**：首次打包 `dist/PhotoLens-1.0-universal.zip`（1.26 MB），解压后直接运行验证
+- **Gitee 仓库元数据**：description 设置为项目简介、license=MIT、default_branch=main（修正了 Gitee 默认的 master 分支）、homepage 指向 Release 页
+- **Gitee Release v1.0（后改名为 PhotoLens-1.0）**：创建 Release、上传通用二进制附件、填写完整 Release Note
