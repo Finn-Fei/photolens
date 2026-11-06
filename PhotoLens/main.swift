@@ -859,7 +859,10 @@ final class ViewerController: NSViewController, FilmstripDelegate {
     private let nameLabel = NSTextField(labelWithString: "没有打开图片")
     private let indexLabel = NSTextField(labelWithString: "")
     private let zoomLabel = NSTextField(labelWithString: "")
-    private static let defaultHint = "滚轮缩放 · 拖动平移 · 按住 Z 放大镜 · ← → 切换"
+    private static let appVersion: String =
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "未知版本"
+    private static let defaultHint =
+        "Photo Lens \(appVersion) · 滚轮缩放 · 拖动平移 · 按住 Z 放大镜 · ← → 切换"
     private let hintLabel = NSTextField(labelWithString: ViewerController.defaultHint)
     private var hintResetWork: DispatchWorkItem?
 
@@ -1323,6 +1326,7 @@ final class ViewerController: NSViewController, FilmstripDelegate {
         lines.append("")
         lines.append(contentsOf: PhotoCore.metadataLines(
             for: url, pixelSize: CGSize(width: loaded.cg.width, height: loaded.cg.height)))
+        lines.append("版本 Photo Lens \(Self.appVersion)")
         infoText.string = lines.joined(separator: "\n")
         if !infoPanel.isHidden { viewDidLayout() }
     }
