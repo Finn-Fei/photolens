@@ -423,18 +423,18 @@ struct ViewTransform {
         self.imageSize = imageSize
     }
 
-    /// 适合窗口的缩放比（图片比窗口小时不超过 1，避免糊化放大）
+    /// 适合窗口的缩放比：小图也放大铺满可用区域，窗口变大时图片跟着变大（与系统预览一致）
     var fitScale: CGFloat {
         guard imageSize.width > 0, imageSize.height > 0,
               viewSize.width > 2, viewSize.height > 2 else { return 1 }
         let available = CGSize(width: max(1, viewSize.width - Self.fitPadding * 2),
                                height: max(1, viewSize.height - Self.fitPadding * 2))
         let scale = min(available.width / imageSize.width, available.height / imageSize.height)
-        return min(scale, 1)
+        return min(max(Self.minScale, scale), Self.maxScale)
     }
 
     mutating func fit() {
-        scale = max(Self.minScale, fitScale)
+        scale = fitScale
         offset = .zero
     }
 

@@ -33,7 +33,11 @@ check("fit 后 scale 等于 fitScale", nearlyEqual(t.scale, expectedFit, toleran
 
 var small = ViewTransform(viewSize: CGSize(width: 1000, height: 700),
                           imageSize: CGSize(width: 100, height: 80))
-check("小图不被放大", nearlyEqual(small.fitScale, 1, tolerance: 0.001), "得到 \(small.fitScale)")
+small.fit()
+check("小图也放大铺满可用高度", nearlyEqual(small.imageRect.height, 652, tolerance: 0.5),
+      "得到 \(small.imageRect.height)")
+check("小图放大后仍受 maxScale 约束", small.fitScale <= ViewTransform.maxScale,
+      "得到 \(small.fitScale)")
 
 // MARK: 2.5 填满窗口的缩放比
 

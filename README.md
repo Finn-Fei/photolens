@@ -5,11 +5,11 @@
 [![Platform](https://img.shields.io/badge/macOS-13%2B-silver)](https://support.apple.com/HT201232)
 [![Architecture](https://img.shields.io/badge/Apple%20Silicon%20%2B%20Intel-ARM64%20%2F%20X86_64-black)](#)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-PhotoLens--1.4-green.svg)](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.4)
+[![Release](https://img.shields.io/badge/release-PhotoLens--1.5-green.svg)](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.5)
 
 一个用 Swift 从零写的 macOS 图片查看器，专治「系统预览用不顺手」。没有花里胡哨的功能，就是把看图这件事做对：滚轮对准你鼠标指的那个点缩放、按住左键拖动平移、左右并排对比两张图、按规则给画质打分。
 
-**快速下载 → [Releases](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.4)**
+**快速下载 → [Releases](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.5)**
 
 ![界面截图](docs/screenshot.png)
 
@@ -54,7 +54,12 @@
 
 ## 📝 更新记录
 
-版本号遵循软件正式名称，形如 `PhotoLens-1.4`。完整版本演进见 [CHANGELOG.md](CHANGELOG.md)，以下是最新条目。
+版本号遵循软件正式名称，形如 `PhotoLens-1.5`。完整版本演进见 [CHANGELOG.md](CHANGELOG.md)，以下是最新条目。
+
+### PhotoLens-1.5 — 2026-11-06
+
+**修复**
+- **窗口变大后图片不再跟着变大，只有黑边变大**：适配模式的 100% 上限使图片到达 1:1 后锁定；改为允许放大，小图也铺满画布，与系统预览一致
 
 ### PhotoLens-1.4 — 2026-11-06
 
@@ -205,7 +210,7 @@
 
 ## 🚀 安装
 
-1. 下载 [Releases](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.4) 里的 `PhotoLens-1.4-universal.zip`
+1. 下载 [Releases](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.5) 里的 `PhotoLens-1.5-universal.zip`
 2. 解压，把 `PhotoLens.app` 拖进「应用程序」
 3. **首次打开请右键 → 打开**（本程序没有 Apple 开发者签名，直接双击会被 Gatekeeper 拦下）
 
@@ -228,7 +233,7 @@ xattr -dr com.apple.quarantine /Applications/PhotoLens.app
 
 ## 🧪 运行单元测试
 
-44 项断言覆盖缩放/平移/夹紧数学、Retina 像素语义、元信息、缩略图上限、画质评分、另存写盘、六种排序规则、文件夹分组、填满缩放：
+46 项断言覆盖缩放/平移/夹紧数学、Retina 像素语义、元信息、缩略图上限、画质评分、另存写盘、六种排序规则、文件夹分组、填满缩放：
 
 ```bash
 xcrun swiftc -swift-version 5 -target arm64-apple-macos13.0 \
