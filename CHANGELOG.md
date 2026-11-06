@@ -1,6 +1,22 @@
 # 更新记录
 
-版本号遵循软件正式名称，形如 `PhotoLens-1.5`。本文件与 [README.md](README.md) 的「更新记录」章节保持同步。
+版本号遵循软件正式名称，形如 `PhotoLens-1.6`。本文件与 [README.md](README.md) 的「更新记录」章节保持同步。
+
+## PhotoLens-1.6 — 2026-11-06
+
+### 新增
+- **「设为默认看图工具」**（应用菜单）：一次把 JPG / JPEG / PNG / HEIC / HEIF / TIFF / GIF / BMP / WEBP / AVIF 的默认打开方式改为 Photo Lens；结果以读回的实际 handler 判定，未全部生效时在提示里给出 Finder 手动设置步骤
+- **Info.plist 补齐 `CFBundleDocumentTypes`**：由只声明 `public.image` 扩展为 10 个具体图片类型（`CFBundleTypeRole = Viewer`，`LSHandlerRank = Alternate`），Finder「打开方式」列表稳定出现 Photo Lens，「显示简介」里可选「始终以此方式打开」
+
+### 实测结论（macOS 27.2，Build 26B123）
+- `LSSetDefaultRoleHandlerForContentType` **返回 `noErr` 但不生效**：对 8 个类型调用后，新进程读回仍是原 handler，落盘也没有对应记录 → 弃用
+- `NSWorkspace.setDefaultApplication(at:toOpen:)`（macOS 12+）**生效**：9 个类型全部改为 `local.photolens.viewer`，`LSCopyDefaultRoleHandlerForContentType` 读回一致，过程中没有弹用户确认框
+- 注册取证：改动前 `lsregister -dump` 里该应用的 `claimed UTIs` 只有 `public.image`；改动后为 `public.image, public.jpeg, public.png, public.heic, public.heif, public.tiff, org.webmproject.webp, com.compuserve.gif, com.microsoft.bmp, public.avif`
+- 没有加 `UTImportedTypeDeclarations`：这批类型都由系统预声明，应用只是声明自己支持它们
+
+### 说明
+- 系统允许应用自己设默认，但用户随时可以在 Finder「显示简介 → 打开方式 → 全部更改」覆盖回来，最后一次修改生效
+- Windows 版（Avalonia）未打包成安装器，没有 `AppxManifest` / 注册表文件关联，暂不支持设为默认
 
 ## PhotoLens-1.5 — 2026-11-06
 

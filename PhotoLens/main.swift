@@ -1867,6 +1867,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
+    // MARK: - 设为默认图片查看器
+
+    /// 与 Info.plist 的 CFBundleDocumentTypes 保持一致；avif 在部分 SDK 里没有静态成员，按标识符兜底
+    private static let documentTypes: [UTType] = {
+        var types: [UTType] = [.jpeg, .png, .heic, .heif, .tiff, .gif, .bmp, .webP]
+        if let avif = UTType("public.avif") ?? UTType(filenameExtension: "avif") { types.append(avif) }
+        return types
+    }()
+
+    /// macOS 12+ 的官方通道是 NSWorkspace.setDefaultApplication；
+    /// 旧的 LSSetDefaultRoleHandlerForContentType 在 macOS 27 上返回 noErr 却不生效，别用
+    @objc private func setAsDefaultViewer() {
+        let appURL = Bundle.main.bundleURL
+        let bundleID = Bundle.main.bundleIdentifier
+        let types = Self.documentTypes
+        Task { @MainActor in
+            var refused: [String] = []
+            for type in types {
+                do {
+                    try await NSWorkspace.shared.setDefaultApplication(at: appURL, toOpen: type)
+                } catch {
+                    refused.append(type.identifier)
+                }
+            }
+            // 以实际读回的 handler 为准，不以 API 返回值为准
+            let applied = types.filter {
+                LSCopyDefaultRoleHandlerForContentType($0.identifier as CFString, LSRolesMask.all)?
+                    .takeRetainedValue() as String? == bundleID
+            }
+            self.reportDefaultViewerResult(applied: applied, refused: refused, total: types.count)
+        }
+    }
+
+    private func reportDefaultViewerResult(applied: [UTType], refused: [String], total: Int) {
+        let names = applied.compactMap { $0.preferredFilenameExtension?.uppercased() }
+        let alert = NSAlert()
+        if applied.count == total {
+            alert.messageText = "已设为默认看图工具"
+            alert.informativeText = "现在双击 \(names.joined(separator: "、")) 文件会直接用 Photo Lens 打开。"
+            alert.alertStyle = .informational
+        } else {
+            alert.messageText = "系统没有接受全部修改"
+            let missing = Self.documentTypes.filter { refused.contains($0.identifier) }
+                .compactMap { $0.preferredFilenameExtension?.uppercased() }
+            alert.informativeText = """
+            已生效：\(names.isEmpty ? "无" : names.joined(separator: "、"))
+            未生效：\(missing.isEmpty ? "无" : missing.joined(separator: "、"))
+
+            可以手动设置：在访达里右键任一图片 →「显示简介」→「打开方式」选 Photo Lens → 点「全部更改」。
+            """
+            alert.alertStyle = .warning
+        }
+        alert.addButton(withTitle: "好")
+        alert.runModal()
+    }
+
     private func buildMenu() {
         let mainMenu = NSMenu()
 
@@ -1878,6 +1934,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                keyEquivalent: "")
         about.target = NSApp
         appMenu.addItem(about)
+        appMenu.addItem(NSMenuItem.separator())
+        let setDefault = NSMenuItem(title: "设为默认看图工具",
+                                    action: #selector(setAsDefaultViewer),
+                                    keyEquivalent: "")
+        setDefault.target = self
+        appMenu.addItem(setDefault)
         appMenu.addItem(NSMenuItem.separator())
         let hide = NSMenuItem(title: "隐藏 Photo Lens", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         hide.target = NSApp
