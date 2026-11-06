@@ -5,11 +5,11 @@
 [![Platform](https://img.shields.io/badge/macOS-13%2B-silver)](https://support.apple.com/HT201232)
 [![Architecture](https://img.shields.io/badge/Apple%20Silicon%20%2B%20Intel-ARM64%20%2F%20X86_64-black)](#)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-PhotoLens--1.2-green.svg)](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.2)
+[![Release](https://img.shields.io/badge/release-PhotoLens--1.3-green.svg)](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.3)
 
 一个用 Swift 从零写的 macOS 图片查看器，专治「系统预览用不顺手」。没有花里胡哨的功能，就是把看图这件事做对：滚轮对准你鼠标指的那个点缩放、按住左键拖动平移、左右并排对比两张图、按规则给画质打分。
 
-**快速下载 → [Releases](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.2)**
+**快速下载 → [Releases](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.3)**
 
 ![界面截图](docs/screenshot.png)
 
@@ -53,7 +53,16 @@
 
 ## 📝 更新记录
 
-版本号遵循软件正式名称，形如 `PhotoLens-1.2`。完整版本演进见 [CHANGELOG.md](CHANGELOG.md)，以下是最新条目。
+版本号遵循软件正式名称，形如 `PhotoLens-1.3`。完整版本演进见 [CHANGELOG.md](CHANGELOG.md)，以下是最新条目。
+
+### PhotoLens-1.3 — 2026-11-06
+
+**新增**
+- 「适配 / 填满」切换按钮（默认适配）：填满时等比放大铺满画布、超出裁切，可拖动查看；状态记忆
+- 底栏区分「适合窗口 xx%」与「填满窗口 xx%」
+
+**修复**
+- 填满模式图片绘制超出画布边界、覆盖底栏与列表栏（绘制增加边界裁剪）
 
 ### PhotoLens-1.2 — 2026-11-06
 

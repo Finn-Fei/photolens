@@ -438,6 +438,21 @@ struct ViewTransform {
         offset = .zero
     }
 
+    /// 铺满窗口的缩放比：取较大边，铺满画布，超出部分由画布裁切；允许放大
+    var fillScale: CGFloat {
+        guard imageSize.width > 0, imageSize.height > 0,
+              viewSize.width > 2, viewSize.height > 2 else { return 1 }
+        let scale = max(viewSize.width / imageSize.width,
+                        viewSize.height / imageSize.height)
+        return min(max(Self.minScale, scale), Self.maxScale)
+    }
+
+    mutating func fill() {
+        scale = fillScale
+        offset = .zero
+        clamp()
+    }
+
     mutating func setScale(_ newScale: CGFloat, resetOffset: Bool) {
         scale = min(max(newScale, Self.minScale), Self.maxScale)
         if resetOffset { offset = .zero }

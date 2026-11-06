@@ -35,6 +35,25 @@ var small = ViewTransform(viewSize: CGSize(width: 1000, height: 700),
                           imageSize: CGSize(width: 100, height: 80))
 check("小图不被放大", nearlyEqual(small.fitScale, 1, tolerance: 0.001), "得到 \(small.fitScale)")
 
+// MARK: 2.5 填满窗口的缩放比
+
+var fillT = ViewTransform(viewSize: CGSize(width: 1000, height: 700),
+                          imageSize: CGSize(width: 2000, height: 3000))
+let expectedFill: CGFloat = max(1000.0 / 2000.0, 700.0 / 3000.0)
+check("fillScale 取较大边", nearlyEqual(fillT.fillScale, expectedFill, tolerance: 0.001),
+      "得到 \(fillT.fillScale)，期望 \(expectedFill)")
+fillT.fill()
+check("fill 后 scale 等于 fillScale", nearlyEqual(fillT.scale, expectedFill, tolerance: 0.001))
+check("fill 后图片铺满宽度", nearlyEqual(fillT.imageRect.width, 1000, tolerance: 0.5),
+      "得到 \(fillT.imageRect.width)")
+
+var fillSmall = ViewTransform(viewSize: CGSize(width: 1000, height: 700),
+                              imageSize: CGSize(width: 100, height: 80))
+check("fill 允许放大小图", fillSmall.fillScale > 1.01, "得到 \(fillSmall.fillScale)")
+fillSmall.fill()
+check("fill 后小图铺满窗口", nearlyEqual(fillSmall.imageRect.width, 1000, tolerance: 0.5),
+      "得到 \(fillSmall.imageRect.width)")
+
 // MARK: 3. 缩放锚点不漂移
 
 // 适配状态下图片小于视口，居中夹取会让水平锚点失效；

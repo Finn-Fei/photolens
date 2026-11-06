@@ -495,9 +495,17 @@ final class CanvasView: NSView {
 
     func fitToWindow() {
         isFitted = true
-        transform.fit()
+        if fillMode { transform.fill() } else { transform.fit() }
         needsDisplay = true
         onScaleChange?(transform.scale)
+    }
+
+    /// 适配 / 填满窗口：切换后立即重新排布
+    var fillMode = false {
+        didSet {
+            guard fillMode != oldValue else { return }
+            if isFitted { fitToWindow() } else { needsDisplay = true }
+        }
     }
 
     func setActualSize() {
@@ -522,6 +530,12 @@ final class CanvasView: NSView {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         ctx.setFillColor(NSColor(calibratedWhite: 0.055, alpha: 1).cgColor)
         ctx.fill(bounds)
+
+        // AppKit 不会把绘制裁剪到视图边界：填满模式下图片矩形大于画布，
+        // 不在这里裁剪就会画到底栏和列表栏上
+        ctx.saveGState()
+        ctx.clip(to: bounds)
+        defer { ctx.restoreGState() }
 
         guard let image else {
             drawMessage()
@@ -609,7 +623,11 @@ final class CanvasView: NSView {
     override func layout() {
         super.layout()
         transform.viewSize = bounds.size
-        if isFitted { transform.fit() } else { transform.clamp() }
+        if isFitted {
+            if fillMode { transform.fill() } else { transform.fit() }
+        } else {
+            transform.clamp()
+        }
         onScaleChange?(transform.scale)
         needsDisplay = true
 
@@ -858,6 +876,9 @@ final class ViewerController: NSViewController, FilmstripDelegate {
     /// 一键展开/折叠所有分组，仅在分组模式下可用
     private lazy var collapseAllToggle = makeButton("折叠全部", action: #selector(toggleCollapseAll(_:)),
                                                     tip: "展开 / 折叠所有分组")
+    /// 适配（整图可见、按比例留边）/ 填满（铺满画布、超出裁切）切换
+    private lazy var fillToggle = makeButton("适配", action: #selector(toggleFillMode),
+                                             tip: "整图适配窗口 / 填满窗口（超出部分裁切）")
     private let infoPanel = NSVisualEffectView()
     private let infoText = NSTextView()
 
@@ -889,6 +910,7 @@ final class ViewerController: NSViewController, FilmstripDelegate {
         ?? .nameAscending
     /// 分组开关与每组的折叠状态，都持久化，重启后恢复
     private var groupByFolder = UserDefaults.standard.bool(forKey: "groupByFolder")
+    private var fillWindow = UserDefaults.standard.bool(forKey: "fillWindow")
     private var collapsedGroups: Set<String> =
         Set(UserDefaults.standard.stringArray(forKey: "collapsedGroups") ?? [])
 
@@ -908,6 +930,9 @@ final class ViewerController: NSViewController, FilmstripDelegate {
         groupToggle.setButtonType(.toggle)
         groupToggle.state = groupByFolder ? .on : .off
         collapseAllToggle.isEnabled = groupByFolder
+        fillToggle.setButtonType(.toggle)
+        fillToggle.state = fillWindow ? .on : .off
+        updateFillToggleTitle()
 
         buildTopBar()
         buildBottomBar()
@@ -1036,6 +1061,7 @@ final class ViewerController: NSViewController, FilmstripDelegate {
             spacer,
             makeButton("适合窗口", action: #selector(fitWindow),
                        tip: "整张图缩放到窗口内显示"),
+            fillToggle,
             makeButton("100%", action: #selector(actualSize),
                        tip: "原图 1 个像素 = 屏幕 1 个物理像素"),
             makeButton("＋", action: #selector(zoomIn)),
@@ -1117,6 +1143,7 @@ final class ViewerController: NSViewController, FilmstripDelegate {
     }
 
     private func buildCanvas() {
+        canvas.fillMode = fillWindow
         canvas.onPrevious = { [weak self] in self?.previousImage() }
         canvas.onNext = { [weak self] in self?.nextImage() }
         canvas.onBackingScaleChanged = { [weak self] scale in
@@ -1137,6 +1164,7 @@ final class ViewerController: NSViewController, FilmstripDelegate {
     }
 
     private func buildCompareCanvas() {
+        compareCanvas.fillMode = fillWindow
         compareCanvas.isHidden = true
         compareCanvas.onPrevious = { [weak self] in self?.stepCompare(-1) }
         compareCanvas.onNext = { [weak self] in self?.stepCompare(1) }
@@ -1503,8 +1531,8 @@ final class ViewerController: NSViewController, FilmstripDelegate {
     private func canvasScaleText(_ scale: CGFloat) -> String {
         if canvas.image == nil { return "" }
         let percent = Int(round(scale * 100))
-        if abs(scale - canvas.fitScale) < 0.005 && canvas.fitScale != 1 {
-            return "适合窗口 \(percent)%"
+        if canvas.isFitted {
+            return "\(canvas.fillMode ? "填满窗口" : "适合窗口") \(percent)%"
         }
         return "\(percent)%"
     }
@@ -1589,6 +1617,22 @@ final class ViewerController: NSViewController, FilmstripDelegate {
     }
 
     @objc func fitWindow() { canvas.fitToWindow() }
+
+    /// 切换「适配 / 填满」：填满时铺满画布、超出裁切，可拖动查看
+    @objc func toggleFillMode() {
+        fillWindow.toggle()
+        UserDefaults.standard.set(fillWindow, forKey: "fillWindow")
+        fillToggle.state = fillWindow ? .on : .off
+        updateFillToggleTitle()
+        canvas.fillMode = fillWindow
+        compareCanvas.fillMode = fillWindow
+        canvas.fitToWindow()
+        if compareOn { compareCanvas.fitToWindow() }
+    }
+
+    private func updateFillToggleTitle() {
+        fillToggle.title = fillWindow ? "填满" : "适配"
+    }
 
     @objc func actualSize() { canvas.setActualSize() }
 
