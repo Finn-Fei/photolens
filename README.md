@@ -5,11 +5,11 @@
 [![Platform](https://img.shields.io/badge/macOS-13%2B-silver)](https://support.apple.com/HT201232)
 [![Architecture](https://img.shields.io/badge/Apple%20Silicon%20%2B%20Intel-ARM64%20%2F%20X86_64-black)](#)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-PhotoLens--1.6-green.svg)](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.6)
+[![Release](https://img.shields.io/badge/release-PhotoLens--1.8.2-green.svg)](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.2)
 
 一个用 Swift 从零写的 macOS 图片查看器，专治「系统预览用不顺手」。没有花里胡哨的功能，就是把看图这件事做对：滚轮对准你鼠标指的那个点缩放、按住左键拖动平移、左右并排对比两张图、按规则给画质打分。
 
-**快速下载 → [Releases](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.6)**
+**快速下载 → [Releases](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.2)**
 
 ![界面截图](docs/screenshot.png)
 
@@ -21,6 +21,7 @@
 - 📊 **规则型画质评分** — 分辨率 / 锐度 / 曝光 / 对比 / 色彩 五项加权，显示在信息面板
 - 🎨 **玻璃风格两侧箭头** — 主视图两侧半透明按钮，鼠标悬停才高亮
 - 🔎 **放大镜** — 按住 `Z` 跟随鼠标，2 倍放大看细节
+- 🗑 **列表右键移到废纸篓** — 确认后进系统回收站，⌘Z 可撤销，删除后自动选中下一条
 
 ## 🧠 技术栈
 
@@ -47,6 +48,7 @@
 - **画质评分**：分辨率、锐度、曝光、对比、色彩五项加权（0.30 / 0.20 / 0.20 / 0.18 / 0.12），显示在信息面板
 - **信息面板**：像素尺寸、文件大小、机身/快门/光圈/ISO/焦距、拍摄时间、修改时间、完整路径
 - **右键菜单**：复制图片、复制文件路径、在访达中复制文件、另存为 JPEG / PNG、打开文件所在位置
+- **列表删除**：左侧图片右键「移到废纸篓」（确认后进系统回收站，⌘Z 撤销）；也可选中后按 `⌫`，或把列表项拖到程序坞废纸篓（系统回传 `.delete`，由本程序执行回收）
 - **100% 真实像素**：按屏幕 backingScale 换算，100% 时 1 个图像像素 = 1 个物理像素
 - **性能**：NSCache 图片缓存 + 前后邻图后台预取，翻图无需等待；缩略图独立缓存且有上限
 - **窗口贴合图片比例**：打开新图库时窗口按图片长宽比自动收放（类似系统预览），方图不再左右留大片黑边；切换图片不调整窗口，避免来回跳动
@@ -56,6 +58,23 @@
 ## 📝 更新记录
 
 版本号遵循软件正式名称，形如 `PhotoLens-1.6`。完整版本演进见 [CHANGELOG.md](CHANGELOG.md)，以下是最新条目。
+
+### PhotoLens-1.8.2 — 2026-11-07
+
+**修复**
+- **拖到废纸篓不删除**：废纸篓会把 `.delete` 回传给源应用，而不是自己搬文件；1.8 的回调里没做回收，所以什么都没发生。现改为收到 `.delete` 即调用 `NSWorkspace.recycle`，可 ⌘Z 撤销
+
+**新增**
+- 选中图片按 `⌫`（或文件菜单「移到废纸篓…」）直接删除，与右键同一套确认框
+- `--dump-drag <图片>` 自检入口与 `/tmp/photolens-drag.log` 拖拽日志
+
+### PhotoLens-1.8 — 2026-11-07
+
+**新增**
+- **列表右键删除**：图片行右键「移到废纸篓」→ 确认框（含文件名）→ 系统回收站（可恢复），删除后刷新列表、分组计数与对比下拉，当前图被删则顺延到下一张
+- **撤销**：文件菜单「撤销移到废纸篓」（⌘Z），按回收站返回的真实路径搬回原处并恢复选中
+- **拖到访达 / 废纸篓**：列表项拖出时写文件 URL（Finder 按移动处理），拖动预览为卡片缩略图；拖拽结束 1 秒后校验原路径，文件不在则剔除条目并提示
+- **失效条目清理**：窗口重新激活时全量校验，外部改名/删除的照片不会留在列表里
 
 ### PhotoLens-1.6 — 2026-11-06
 
@@ -221,7 +240,7 @@
 
 ## 🚀 安装
 
-1. 下载 [Releases](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.6) 里的 `PhotoLens-1.6-universal.zip`
+1. 下载 [Releases](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.2) 里的 `PhotoLens-1.8.2-universal.zip`
 2. 解压，把 `PhotoLens.app` 拖进「应用程序」
 3. **首次打开请右键 → 打开**（本程序没有 Apple 开发者签名，直接双击会被 Gatekeeper 拦下）
 4. 想把 Photo Lens 设成默认识图软件：菜单栏「Photo Lens → 设为默认看图工具」；也可以右键任一图片 →「显示简介」→「打开方式」选 Photo Lens → 点「全部更改」
@@ -245,7 +264,7 @@ xattr -dr com.apple.quarantine /Applications/PhotoLens.app
 
 ## 🧪 运行单元测试
 
-46 项断言覆盖缩放/平移/夹紧数学、Retina 像素语义、元信息、缩略图上限、画质评分、另存写盘、六种排序规则、文件夹分组、填满缩放：
+56 项断言覆盖缩放/平移/夹紧数学、Retina 像素语义、元信息、缩略图上限、画质评分、另存写盘、六种排序规则、文件夹分组、填满缩放、删除后选中索引、拖拽结束归属：
 
 ```bash
 xcrun swiftc -swift-version 5 -target arm64-apple-macos13.0 \
@@ -268,6 +287,7 @@ xcrun swiftc -swift-version 5 -target arm64-apple-macos13.0 \
 | `L` | 显示 / 隐藏左侧列表 |
 | 按住 `Z` | 放大镜 |
 | `Esc` | 退出全屏 |
+| `⌫` | 删除当前图片（确认后移到废纸篓，⌘Z 撤销） |
 | `⌘O` / `⇧⌘O` | 打开文件夹 / 打开图片 |
 
 ## ⚠️ 已知限制

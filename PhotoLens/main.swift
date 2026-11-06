@@ -154,11 +154,107 @@ final class GlassArrowButton: NSVisualEffectView {
     }
 }
 
+// MARK: - 拖拽诊断日志
+
+/// 无法在本机合成鼠标事件时，靠它取证：用户拖一次，日志里能看到会话是否启动、
+/// 系统问的掩码上下文、结束时的 operation（`[]` 通常是目标拒收）
+enum DragLog {
+    private static let url = URL(fileURLWithPath: "/tmp/photolens-drag.log")
+
+    static func write(_ message: String) {
+        let line = "\(Date()) \(message)\n"
+        guard let data = line.data(using: .utf8) else { return }
+        if let handle = try? FileHandle(forWritingTo: url) {
+            handle.seekToEndOfFile()
+            handle.write(data)
+            try? handle.close()
+        } else {
+            try? data.write(to: url)
+        }
+    }
+
+    static func reset() {
+        try? "".write(to: url, atomically: true, encoding: .utf8)
+    }
+}
+
+// MARK: - 拖拽内容自检（--dump-drag <图片路径>）
+
+/// 不依赖鼠标：把「将要写进剪贴板的内容」真实写一遍再读回，证明 Finder 看到的是什么。
+/// 用法：/Applications/PhotoLens.app/Contents/MacOS/PhotoLens --dump-drag /path/to/a.jpg
+enum DragDump {
+    static func run(path: String) {
+        let url = URL(fileURLWithPath: path)
+        print("dump-drag 文件：\(url.path)")
+        print("文件存在：\(FileManager.default.fileExists(atPath: url.path))")
+
+        let mask = FilmstripView.outsideOperationMask
+        let bits = [("copy", NSDragOperation.copy), ("link", .link), ("generic", .generic),
+                    ("private", .private), ("move", .move), ("delete", .delete)]
+            .filter { mask.contains($0.1) }.map { $0.0 }.joined(separator: "|")
+        print("应用外掩码：rawValue=\(mask.rawValue) 位=\(bits)")
+        print("废纸篓协商：掩码必须含 delete —— 系统把 .delete 回传给我们，由本应用执行回收")
+
+        dump(名称: "A. NSURL 直写", writers: [url as NSURL], expected: url)
+        let item = NSPasteboardItem()
+        item.setString(url.absoluteString, forType: .fileURL)
+        item.setString(url.lastPathComponent, forType: NSPasteboard.PasteboardType("public.url-name"))
+        dump(名称: "B. 当前实现（public.file-url 字符串）", writers: [item], expected: url)
+    }
+
+    private static func dump(名称: String, writers: [NSPasteboardWriting], expected: URL) {
+        let board = NSPasteboard.withUniqueName()
+        board.clearContents()
+        let ok = board.writeObjects(writers)
+        let types = board.types ?? []
+        print("\n--- \(名称) 写入成功=\(ok) 类型数=\(types.count) 含 public.file-url=\(types.contains(.fileURL))")
+        for type in types {
+            let value = board.string(forType: type) ?? "<二进制/非字符串>"
+            print("    \(type.rawValue) = \(value)")
+        }
+        let back = board.readObjects(forClasses: [NSURL.self], options: nil) as? [URL] ?? []
+        print("    读回 NSURL（\(back.count) 个）：\(back.map { $0.path })")
+        print("    目标侧可用性：\(back.first?.path == expected.path ? "按文件可识别" : "不可识别")")
+        board.releaseGlobally()
+    }
+}
+
+// MARK: - 列表 / 主图之间的拖拽分隔条
+
+final class StripDivider: NSView {
+    var onDrag: ((CGFloat) -> Void)?
+    var onEnd: (() -> Void)?
+    private var lastX: CGFloat = 0
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .resizeLeftRight)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        lastX = event.locationInWindow.x
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        let dx = event.locationInWindow.x - lastX
+        guard dx != 0 else { return }
+        lastX = event.locationInWindow.x
+        onDrag?(dx)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        onEnd?()
+    }
+}
+
 // MARK: - 左侧胶片栏
 
 protocol FilmstripDelegate: AnyObject {
     func filmstrip(_ strip: FilmstripView, didSelect index: Int)
     func filmstrip(_ strip: FilmstripView, didToggleGroup path: String)
+    func filmstrip(_ strip: FilmstripView, didRequestTrash index: Int)
+    /// 拖拽结束：`operation` 是目标最终协商出的操作。废纸篓只把 `.delete` 回传，
+    /// 真正的回收要由源应用执行；`.move` 由目标自己搬文件
+    func filmstrip(_ strip: FilmstripView, didFinishDragging url: URL, operation: NSDragOperation)
 }
 
 /// 列表行：要么是分组标题，要么是一张图片（值为扁平 urls 的索引）
@@ -192,6 +288,12 @@ final class FilmstripView: NSView, NSDraggingSource {
     private var pressPoint: NSPoint = .zero
     private let dragThreshold: CGFloat = 4
     private var draggingSession: NSDraggingSession?
+    /// 正在拖出的文件，拖拽结束后用于校验它是否还在原路径
+    private var draggingURL: URL?
+    /// 本次拖拽是否已经记过「拖出窗口」，避免每次移动都写日志
+    private var loggedOutside = false
+    /// 右键点中的行（扁平索引），菜单动作靠它定位
+    private var contextIndex = -1
     private var rows: [FilmstripEntry] = []
     private var rowOffsets: [CGFloat] = []
     private var contentHeight: CGFloat = 0
@@ -338,6 +440,7 @@ final class FilmstripView: NSView, NSDraggingSource {
             pressIndex = flatIndex
         }
         pressPoint = point
+        DragLog.write("mouseDown pressIndex=\(pressIndex) rows=\(rows.count)")
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -350,14 +453,36 @@ final class FilmstripView: NSView, NSDraggingSource {
 
         // 位移超过阈值：进入拖拽，且不触发选中
         let url = urls[pressIndex]
+        DragLog.write("mouseDragged 进入拖拽 url=\(url.lastPathComponent) 距离=\(Int(distance))")
         let draggingImage = store.image(for: url, onReady: { [weak self] in
             self?.needsDisplay = true
         }) ?? placeholderDragImage()
-        let item = NSDraggingItem(pasteboardWriter: url as NSURL)
-        item.setDraggingFrame(photoRect(flatIndex: pressIndex), contents: draggingImage)
+        // 显式写 public.file-url 字符串（NSURL 写法会附带文本类型，Finder 侧可能按文本处理）
+        let boardItem = NSPasteboardItem()
+        boardItem.setString(url.absoluteString, forType: .fileURL)
+        boardItem.setString(url.lastPathComponent,
+                            forType: NSPasteboard.PasteboardType("public.url-name"))
+        let item = NSDraggingItem(pasteboardWriter: boardItem)
+        let frame = photoRect(flatIndex: pressIndex)
+        item.setDraggingFrame(frame, contents: draggingImage)
+        DragLog.write("拖拽载荷 url=\(url.absoluteString) 帧=\(frame) 缩略图=\(draggingImage.size)")
         let session = beginDraggingSession(with: [item], event: event, source: self)
         session.animatesToStartingPositionsOnCancelOrFail = true
         draggingSession = session
+        draggingURL = url
+        loggedOutside = false
+    }
+
+    /// 会话确实建立（能到这里就证明拖拽启动了，而不是被点击/滚动手势吃掉）
+    func draggingSession(_ session: NSDraggingSession, willBeginAt screenPoint: NSPoint) {
+        DragLog.write("willBeginAt 屏幕点=\(screenPoint) 项数=\(session.draggingPasteboard.pasteboardItems?.count ?? 0)")
+    }
+
+    /// 鼠标移动中记一行：只记第一次拖出窗口，用来区分「拖到废纸篓」与「没拖」
+    func draggingSession(_ session: NSDraggingSession, movedTo screenPoint: NSPoint) {
+        guard !loggedOutside, let window, !window.frame.contains(screenPoint) else { return }
+        loggedOutside = true
+        DragLog.write("movedTo 已拖出窗口 屏幕点=\(screenPoint)")
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -386,6 +511,13 @@ final class FilmstripView: NSView, NSDraggingSource {
         // 拖拽已经发生过，后续即使收到 mouseUp 也不能再算点击
         pressIndex = -1
         pressHeader = nil
+        DragLog.write("endedAt operation=\(operation.rawValue)"
+            + " 含 move=\(operation.contains(.move)) 含 delete=\(operation.contains(.delete))"
+            + " 文件是否还在=\(draggingURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false)")
+        if let url = draggingURL {
+            draggingURL = nil
+            delegate?.filmstrip(self, didFinishDragging: url, operation: operation)
+        }
     }
 
     /// 缩略图还没生成时也要能拖，否则首次拖出会静默失败
@@ -404,6 +536,24 @@ final class FilmstripView: NSView, NSDraggingSource {
         return image
     }
 
+    /// 右键菜单：只对图片行生效，组头不弹
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let point = convert(event.locationInWindow, from: nil)
+        guard let row = rowIndex(at: point), case .photo(let flatIndex) = rows[row],
+              urls.indices.contains(flatIndex) else { return nil }
+        contextIndex = flatIndex
+        let menu = NSMenu()
+        let item = NSMenuItem(title: "移到废纸篓", action: #selector(trashClicked), keyEquivalent: "")
+        item.target = self
+        menu.addItem(item)
+        return menu
+    }
+
+    @objc private func trashClicked() {
+        guard urls.indices.contains(contextIndex) else { return }
+        delegate?.filmstrip(self, didRequestTrash: contextIndex)
+    }
+
     func scrollToVisible(index: Int) {
         guard urls.indices.contains(index), let scroll = enclosingScrollView else { return }
         let rect = photoRect(flatIndex: index)
@@ -413,9 +563,15 @@ final class FilmstripView: NSView, NSDraggingSource {
         scroll.contentView.scrollToVisible(rect.insetBy(dx: 0, dy: -28))
     }
 
+    /// 应用外（访达窗口 / 废纸篓）写的是文件 URL：允许移动与 delete，废纸篓才收
+    static let outsideOperationMask: NSDragOperation = [.copy, .move, .delete]
+
     func draggingSession(_ session: NSDraggingSession,
                          sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
-        .copy
+        let mask: NSDragOperation = context == .outsideApplication
+            ? FilmstripView.outsideOperationMask : .copy
+        DragLog.write("sourceOperationMaskFor context=\(context == .outsideApplication ? "outside" : "inside") mask=\(mask.rawValue)")
+        return mask
     }
 }
 
@@ -527,6 +683,9 @@ final class CanvasView: NSView {
 
     // MARK: 绘制
 
+    /// 拖动分隔条时临时降低插值质量：图片跟着连续重排，先保证跟手，松手后再出高清
+    var liveResize = false
+
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         ctx.setFillColor(NSColor(calibratedWhite: 0.055, alpha: 1).cgColor)
@@ -542,10 +701,15 @@ final class CanvasView: NSView {
             drawMessage()
             return
         }
-        ctx.interpolationQuality = transform.scale >= 1 ? .high : .medium
+        let quality: NSImageInterpolation = liveResize
+            ? .low
+            : (transform.scale >= 1 ? .high : .medium)
+        ctx.interpolationQuality = liveResize
+            ? .low
+            : (transform.scale >= 1 ? .high : .medium)
         image.draw(in: transform.imageRect, from: .zero, operation: .sourceOver, fraction: 1,
                    respectFlipped: true,
-                   hints: [.interpolation: NSImageInterpolation.high.rawValue])
+                   hints: [.interpolation: quality.rawValue])
 
         if loupeActive, bounds.contains(mouseLocation) {
             drawLoupe(in: ctx, image: image)
@@ -857,6 +1021,8 @@ final class ViewerController: NSViewController, FilmstripDelegate {
 
     private let topBar = NSView()
     private let bottomBar = NSView()
+    /// 顶栏按钮排，用来量「窗口最窄能到多少」——贴合竖图时不把按钮裁掉
+    private var toolbarStack: NSStackView?
     private let stripScroll = NSScrollView()
     private let strip = FilmstripView()
     private let canvas = CanvasView(frame: .zero)
@@ -916,7 +1082,7 @@ final class ViewerController: NSViewController, FilmstripDelegate {
         Set(UserDefaults.standard.stringArray(forKey: "collapsedGroups") ?? [])
 
     override func loadView() {
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 1180, height: 860))
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 1280, height: 920))
         root.wantsLayer = true
         root.layer?.backgroundColor = NSColor(calibratedWhite: 0.055, alpha: 1).cgColor
         view = root
@@ -931,6 +1097,8 @@ final class ViewerController: NSViewController, FilmstripDelegate {
         groupToggle.setButtonType(.toggle)
         groupToggle.state = groupByFolder ? .on : .off
         collapseAllToggle.isEnabled = groupByFolder
+        // 扁平列表下这个按钮点了也没作用，隐藏它给顶栏腾出宽度（窗口能贴得更窄）
+        collapseAllToggle.isHidden = !groupByFolder
         fillToggle.setButtonType(.toggle)
         fillToggle.state = fillWindow ? .on : .off
         updateFillToggleTitle()
@@ -973,22 +1141,32 @@ final class ViewerController: NSViewController, FilmstripDelegate {
     private static let topBarHeight: CGFloat = 46
     private static let bottomBarHeight: CGFloat = 30
     private static let stripPanelWidth: CGFloat = 148
+    /// 列表栏宽度：可拖分隔条调整，重启保留
+    private lazy var stripWidth: CGFloat = {
+        let saved = UserDefaults.standard.double(forKey: "stripWidth")
+        return saved > 0 ? CGFloat(saved) : Self.stripPanelWidth
+    }()
+    private let divider = StripDivider()
+    private var pendingStripWidth: CGFloat?
+    private var stripResizeScheduled = false
 
     override func viewDidLayout() {
         super.viewDidLayout()
         let bounds = view.bounds
         let topHeight = Self.topBarHeight
         let bottomHeight = Self.bottomBarHeight
-        let stripWidth: CGFloat = stripVisible ? Self.stripPanelWidth : 0
+        let stripW: CGFloat = stripVisible ? stripWidth : 0
 
         topBar.frame = NSRect(x: 0, y: bounds.height - topHeight, width: bounds.width, height: topHeight)
         bottomBar.frame = NSRect(x: 0, y: 0, width: bounds.width, height: bottomHeight)
-        stripScroll.frame = NSRect(x: 0, y: bottomHeight, width: stripWidth,
+        stripScroll.frame = NSRect(x: 0, y: bottomHeight, width: stripW,
                                    height: bounds.height - topHeight - bottomHeight)
         stripScroll.isHidden = !stripVisible
-        let contentX: CGFloat = stripVisible ? stripWidth + 1 : 0
+        let contentX: CGFloat = stripVisible ? stripW + 1 : 0
         let contentWidth = bounds.width - contentX
         let contentHeight = bounds.height - topHeight - bottomHeight
+        divider.frame = NSRect(x: stripW - 2, y: bottomHeight, width: 5, height: contentHeight)
+        divider.isHidden = !stripVisible
 
         if compareOn {
             let leftWidth = floor((contentWidth - 1) / 2)
@@ -1079,9 +1257,10 @@ final class ViewerController: NSViewController, FilmstripDelegate {
             makeButton("全屏", action: #selector(toggleFullScreen))
         ])
         stack.orientation = .horizontal
-        stack.spacing = 6
+        stack.spacing = 2
         stack.alignment = .centerY
         stack.translatesAutoresizingMaskIntoConstraints = false
+        toolbarStack = stack
         topBar.addSubview(stack)
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: topBar.leadingAnchor, constant: 14),
@@ -1094,7 +1273,7 @@ final class ViewerController: NSViewController, FilmstripDelegate {
         let button = NSButton(title: title, target: self, action: action)
         button.bezelStyle = .rounded
         button.controlSize = .small
-        button.font = .systemFont(ofSize: 11.5)
+        button.font = .systemFont(ofSize: 11)
         button.toolTip = tip
         button.setContentHuggingPriority(.init(50), for: .horizontal)
         return button
@@ -1146,6 +1325,45 @@ final class ViewerController: NSViewController, FilmstripDelegate {
         strip.delegate = self
         stripScroll.documentView = strip
         view.addSubview(stripScroll)
+
+        divider.wantsLayer = true
+        divider.layer?.backgroundColor = NSColor(calibratedWhite: 0.16, alpha: 1).cgColor
+        divider.onDrag = { [weak self] dx in self?.resizeStrip(by: dx) }
+        divider.onEnd = { [weak self] in
+            guard let self else { return }
+            // 松手：落到最终宽度并恢复高插值，出一帧清晰画面
+            if let target = self.pendingStripWidth {
+                self.pendingStripWidth = nil
+                self.stripWidth = target
+                self.viewDidLayout()
+                self.strip.needsDisplay = true
+            }
+            self.canvas.liveResize = false
+            self.canvas.needsDisplay = true
+            UserDefaults.standard.set(self.stripWidth, forKey: "stripWidth")
+        }
+        view.addSubview(divider)
+    }
+
+    /// 拖动分隔条调整列表栏宽度：96pt 起，且主图至少保留 320pt
+    private func resizeStrip(by delta: CGFloat) {
+        guard stripVisible else { return }
+        let maxWidth = min(420, max(96, view.bounds.width - 320))
+        pendingStripWidth = min(max((pendingStripWidth ?? stripWidth) + delta, 96), maxWidth)
+        // 拖动时先降插值保证跟手，松手再出一帧高清
+        canvas.liveResize = true
+        guard !stripResizeScheduled else { return }
+        stripResizeScheduled = true
+        // 触控板拖动事件密度高于屏幕刷新：每帧只应用一次，避免重复整窗重排
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.stripResizeScheduled = false
+            guard let target = self.pendingStripWidth else { return }
+            self.pendingStripWidth = nil
+            self.stripWidth = target
+            self.viewDidLayout()
+            self.strip.needsDisplay = true
+        }
     }
 
     private func buildCanvas() {
@@ -1312,9 +1530,10 @@ final class ViewerController: NSViewController, FilmstripDelegate {
         comparePicker.removeAllItems()
         comparePicker.addItems(withTitles: list.map { $0.lastPathComponent })
         compareIndex = -1
+        // 必须在 showImage 之前置位：缓存命中的图片会同步走完 applyMain，晚置位就永远贴合不了
+        pendingWindowFit = true
         showImage(at: index)
         pendingScrollIndex = index
-        pendingWindowFit = true
         if compareOn, urls.count > 1 {
             compareIndex = index + 1 < urls.count ? index + 1 : max(0, index - 1)
             comparePicker.selectItem(at: compareIndex)
@@ -1384,35 +1603,47 @@ final class ViewerController: NSViewController, FilmstripDelegate {
         if !infoPanel.isHidden { viewDidLayout() }
         if pendingWindowFit {
             pendingWindowFit = false
-            fitWindowToImage()
+            // 画面可能先于窗口布局就绪（冷启动/刚显示），等下一拍再量尺寸才可靠
+            DispatchQueue.main.async { [weak self] in self?.fitWindowToImage() }
         }
     }
 
-    /// 打开新图库时，像 macOS 预览那样让窗口按图片比例调整一次；
-    /// 只在新图库载入时执行，切换图片不调整，避免窗口来回跳动
+    /// 载入新图库时让窗口贴合图片：哪一侧有多余空间就收哪一侧，另一侧不动。
+    /// 竖图只收窄宽度、保留高度（图片才够大），且不窄于顶栏按钮所需；横图只收高度。
     private func fitWindowToImage() {
-        guard !fillWindow, let size = canvas.imageLogicalSize,
+        guard !fillWindow, let window = view.window,
+              !window.styleMask.contains(.fullScreen),
+              let size = canvas.imageLogicalSize,
               size.width > 0, size.height > 0,
-              let window = view.window,
               let screen = window.screen ?? NSScreen.main else { return }
 
-        let padding: CGFloat = 24 * 2
-        var desiredWidth = size.width + padding + (stripVisible ? Self.stripPanelWidth : 0)
-        var desiredHeight = size.height + padding + Self.topBarHeight + Self.bottomBarHeight
-
-        // 超出屏幕时等比收缩，避免窗口跑到屏幕外
+        let padding: CGFloat = ViewTransform.fitPadding * 2
+        let strip = stripVisible ? stripWidth : 0
         let visible = screen.visibleFrame
-        let factor = min(1, visible.width * 0.94 / desiredWidth, visible.height * 0.92 / desiredHeight)
-        desiredWidth *= factor
-        desiredHeight *= factor
+        let content = window.contentLayoutRect
+        let canvasWidth = content.width - strip
+        let canvasHeight = content.height - Self.topBarHeight - Self.bottomBarHeight
+        guard canvasWidth > padding, canvasHeight > padding else { return }
 
-        let contentWidth = max(760, desiredWidth)
-        let contentHeight = max(520, desiredHeight)
-        guard abs(window.contentLayoutRect.width - contentWidth) > 2
-                || abs(window.contentLayoutRect.height - contentHeight) > 2 else { return }
+        let imageAspect = size.width / size.height
+        var width = content.width
+        var height = content.height
+
+        if imageAspect < canvasWidth / canvasHeight {
+            // 左右有黑边：宽度收到图片 + 内边距，最窄保留顶栏所需宽度
+            let displayedWidth = (canvasHeight - padding) * imageAspect
+            width = min(max(toolbarMinimumWidth, displayedWidth + padding + strip),
+                        visible.width * 0.94)
+        } else {
+            // 上下有黑边：高度收到图片 + 内边距
+            let displayedHeight = (canvasWidth - padding) / imageAspect
+            height = min(max(520, displayedHeight + padding + Self.topBarHeight + Self.bottomBarHeight),
+                         visible.height * 0.92)
+        }
+        guard abs(content.width - width) > 2 || abs(content.height - height) > 2 else { return }
 
         let center = NSPoint(x: window.frame.midX, y: window.frame.midY)
-        window.setContentSize(NSSize(width: contentWidth, height: contentHeight))
+        window.setContentSize(NSSize(width: width, height: height))
         window.setFrameOrigin(NSPoint(x: center.x - window.frame.width / 2,
                                       y: center.y - window.frame.height / 2))
 
@@ -1423,6 +1654,12 @@ final class ViewerController: NSViewController, FilmstripDelegate {
         frame.origin.y = min(max(frame.origin.y, visible.minY),
                              visible.maxY - frame.height)
         window.setFrame(frame, display: true)
+    }
+
+    /// 顶栏按钮全部排开所需的最小窗口宽度（含两侧 14pt 留白）；尚未布局时退回最小窗口宽度
+    private var toolbarMinimumWidth: CGFloat {
+        guard let stack = toolbarStack, stack.fittingSize.width > 0 else { return 760 }
+        return stack.fittingSize.width + 28
     }
 
     /// 预解码前后各一张，翻图时直接从缓存取，避免等待
@@ -1627,6 +1864,7 @@ final class ViewerController: NSViewController, FilmstripDelegate {
         groupByFolder = sender.state == .on
         UserDefaults.standard.set(groupByFolder, forKey: "groupByFolder")
         collapseAllToggle.isEnabled = groupByFolder
+        collapseAllToggle.isHidden = !groupByFolder
         rebuildStripEntries()
     }
 
@@ -1731,12 +1969,169 @@ final class ViewerController: NSViewController, FilmstripDelegate {
         rebuildStripEntries()
     }
 
+    // MARK: 删除（废纸篓）
+
+    /// 上次删除记录，供「撤销移到废纸篓」把文件搬回原路径
+    private var lastTrashed: (original: URL, trash: URL, index: Int)?
+
+    /// ⌫ / 菜单入口：删除当前显示的图片（与右键同一套确认框）
+    @objc func trashCurrentImage() {
+        guard urls.indices.contains(currentIndex) else {
+            showTransientHint("没有可删除的图片")
+            return
+        }
+        filmstrip(strip, didRequestTrash: currentIndex)
+    }
+
+    func filmstrip(_ strip: FilmstripView, didRequestTrash index: Int) {
+        guard urls.indices.contains(index), let window = view.window else { return }
+        let url = urls[index]
+        let alert = NSAlert()
+        alert.messageText = "将「\(url.lastPathComponent)」移到废纸篓？"
+        alert.informativeText = "文件进入废纸篓，可在访达中恢复。"
+        alert.addButton(withTitle: "移到废纸篓")
+        alert.addButton(withTitle: "取消")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            self?.trash(url: url, index: index)
+        }
+    }
+
+    /// 走系统回收站接口（可恢复），不用 unlink
+    private func trash(url: URL, index: Int) {
+        NSWorkspace.shared.recycle([url]) { [weak self] recycled, error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if let error {
+                    self.present(error, what: "移到废纸篓失败")
+                    return
+                }
+                guard let trashURL = recycled[url] else {
+                    self.showTransientHint("移到废纸篓失败：系统未返回废纸篓位置")
+                    return
+                }
+                self.lastTrashed = (url, trashURL, index)
+                DragLog.write("回收完成 原路径=\(url.path) 废纸篓位置=\(trashURL.path)")
+                self.removeFromList(url: url,
+                                    hint: "已移到废纸篓：\(url.lastPathComponent)（⌘Z 可撤销）")
+            }
+        }
+    }
+
+    @objc func undoTrash(_ sender: Any?) {
+        guard let last = lastTrashed else {
+            showTransientHint("没有可撤销的删除")
+            return
+        }
+        lastTrashed = nil
+        guard FileManager.default.fileExists(atPath: last.trash.path) else {
+            showTransientHint("撤销失败：废纸篓里已找不到该文件")
+            return
+        }
+        do {
+            try FileManager.default.moveItem(at: last.trash, to: last.original)
+        } catch {
+            present(error, what: "撤销失败")
+            return
+        }
+        let at = min(last.index, urls.count)
+        urls.insert(last.original, at: at)
+        reloadLists()
+        showImage(at: at)
+        showTransientHint("已撤销：\(last.original.lastPathComponent) 已放回原处")
+    }
+
+    /// 文件被外部移走/删除后，从列表剔除，避免留下打不开的条目
+    func filmstrip(_ strip: FilmstripView, didFinishDragging url: URL, operation: NSDragOperation) {
+        switch PhotoCore.dragIntent(for: operation) {
+        case .recycle:
+            // 废纸篓只把 .delete 回传：真正的回收必须由源应用执行（1.8 丢到这里导致「拖进废纸篓没反应」）
+            DragLog.write("收到 .delete：由本应用执行回收 \(url.lastPathComponent)")
+            guard let index = urls.firstIndex(of: url) else { return }
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                // 目标已把文件搬走：只清理列表
+                removeFromList(url: url, hint: "文件已不在原位置：\(url.lastPathComponent)")
+                return
+            }
+            trash(url: url, index: index)
+        case .verifyLater:
+            // 拖到访达文件夹是异步搬移：稍等再校验原路径
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self else { return }
+                guard self.urls.contains(url) else { return }
+                guard !FileManager.default.fileExists(atPath: url.path) else { return }
+                self.removeFromList(url: url, hint: "文件已不在原位置：\(url.lastPathComponent)")
+            }
+        case .none:
+            break
+        }
+    }
+
+    /// 回到前台时全量校验一次：外部移动/删除的照片不再留在列表里
+    func pruneMissingImages() {
+        let missing = urls.filter { !FileManager.default.fileExists(atPath: $0.path) }
+        guard !missing.isEmpty else { return }
+        for url in missing { urls.removeAll { $0 == url } }
+        reloadLists()
+        if urls.isEmpty {
+            currentIndex = 0
+            strip.selectedIndex = -1
+            nameLabel.stringValue = ""
+            indexLabel.stringValue = "0 / 0"
+            canvas.showMessage("列表已空")
+        } else {
+            showImage(at: min(currentIndex, urls.count - 1))
+        }
+        let names = missing.map { $0.lastPathComponent }.joined(separator: "、")
+        showTransientHint("已移出列表（文件不存在）：\(names)")
+    }
+
+    /// 列表结构变化后同步胶片栏、分组、对比下拉与窗口状态
+    private func reloadLists() {
+        strip.urls = urls
+        rebuildStripEntries()
+        comparePicker.removeAllItems()
+        comparePicker.addItems(withTitles: urls.map { $0.lastPathComponent })
+        compareIndex = -1
+    }
+
+    private func removeFromList(url: URL, hint: String) {
+        guard let index = urls.firstIndex(of: url) else { return }
+        let before = urls.count
+        urls.remove(at: index)
+        reloadLists()
+        showTransientHint(hint)
+        guard !urls.isEmpty else {
+            currentIndex = 0
+            strip.selectedIndex = -1
+            nameLabel.stringValue = ""
+            indexLabel.stringValue = "0 / 0"
+            canvas.showMessage("列表已空")
+            return
+        }
+        showImage(at: PhotoCore.indexAfterRemoving(index, from: before) ?? 0)
+    }
+
+    private func present(_ error: Error, what: String) {
+        let alert = NSAlert()
+        alert.messageText = what
+        alert.informativeText = error.localizedDescription
+        alert.addButton(withTitle: "好")
+        if let window = view.window {
+            alert.beginSheetModal(for: window)
+        } else {
+            alert.runModal()
+        }
+    }
+
     // MARK: 键盘
 
     func handleGlobalKey(_ event: NSEvent) -> Bool {
         guard event.modifierFlags.intersection([.command, .option, .control]).isEmpty else {
             return false
         }
+        // 文本视图拿到焦点时把按键让回去（信息面板可选中复制，⌫ 不该变成删除图片）
+        if view.window?.firstResponder is NSText { return false }
         return handleKey(event)
     }
 
@@ -1744,6 +2139,10 @@ final class ViewerController: NSViewController, FilmstripDelegate {
         switch event.keyCode {
         case 123: previousImage(); return true
         case 124: nextImage(); return true
+        // ⌫（51）/ 笔记本键盘的 Forward Delete（117）
+        case 51, 117:
+            trashCurrentImage()
+            return true
         case 53:
             if view.window?.styleMask.contains(.fullScreen) == true {
                 view.window?.toggleFullScreen(nil)
@@ -1775,11 +2174,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let viewer = ViewerController()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // 拖拽内容自检：只打印、不开窗口
+        if let index = CommandLine.arguments.firstIndex(of: "--dump-drag"),
+           index + 1 < CommandLine.arguments.count {
+            DragDump.run(path: CommandLine.arguments[index + 1])
+            NSApp.terminate(nil)
+            return
+        }
+        DragLog.reset()
         buildMenu()
 
         // 不再使用 fullSizeContentView，内容区自动避开左上角红绿灯按钮
         window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1180, height: 860),
+            contentRect: NSRect(x: 0, y: 0, width: 1280, height: 920),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
@@ -1817,6 +2224,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.center()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            // 拖到访达/废纸篓或外部改名后，回到本应用时把失效条目剔掉
+            self?.viewer.pruneMissingImages()
+        }
 
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, NSApp.keyWindow === self.window else { return event }
@@ -1954,6 +2367,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let fileMenu = NSMenu(title: "文件")
         add(to: fileMenu, title: "打开文件夹…", action: #selector(ViewerController.chooseFolder), key: "o")
         add(to: fileMenu, title: "打开图片…", action: #selector(ViewerController.chooseFiles), key: "O")
+        add(to: fileMenu, title: "移到废纸篓…", action: #selector(ViewerController.trashCurrentImage), key: "\u{8}")
+        add(to: fileMenu, title: "撤销移到废纸篓", action: #selector(ViewerController.undoTrash(_:)), key: "z")
         fileItem.submenu = fileMenu
 
         let viewItem = NSMenuItem()

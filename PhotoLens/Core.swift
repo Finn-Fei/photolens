@@ -135,6 +135,29 @@ enum PhotoCore {
         }
     }
 
+    /// 从列表里删掉一项后应该选中哪一条：优先顺延到下一条，删的是最后一条则退回上一条；
+    /// 列表被删空时返回 nil
+    static func indexAfterRemoving(_ index: Int, from count: Int) -> Int? {
+        guard count > 1, index >= 0, index < count else { return nil }
+        return min(index, count - 2)
+    }
+
+    /// 拖拽结束后该由谁执行动作
+    enum DragIntent: Equatable {
+        /// 目标把 `.delete` 回传：系统只负责协商，回收必须由源应用做
+        case recycle
+        /// 目标（访达文件夹）自己搬文件，稍后校验原路径是否还在
+        case verifyLater
+        /// 目标拒收（`[]`），什么都不做
+        case none
+    }
+
+    static func dragIntent(for operation: NSDragOperation) -> DragIntent {
+        if operation.contains(.delete) { return .recycle }
+        if !operation.isEmpty { return .verifyLater }
+        return .none
+    }
+
     /// 加载图片并按 EXIF 方向摆正；size 归一化为「1 点 = 1/backingScale 像素」，并附带画质评分
     static func loadDisplayImage(_ url: URL, backingScale: CGFloat) -> LoadedImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
@@ -411,7 +434,7 @@ struct ViewTransform {
     static let minScale: CGFloat = 0.02
     static let maxScale: CGFloat = 20
     /// 适配窗口时四周留白
-    static let fitPadding: CGFloat = 24
+    static let fitPadding: CGFloat = 6
 
     var viewSize: CGSize = .zero
     var imageSize: CGSize = .zero

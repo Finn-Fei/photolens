@@ -25,7 +25,8 @@ check("排序结果", sorted == ["a1.jpg", "A2.JPG", "a10.jpg", "b.jpg"], "得�
 
 var t = ViewTransform(viewSize: CGSize(width: 1000, height: 700),
                       imageSize: CGSize(width: 2000, height: 3000))
-let expectedFit: CGFloat = min(952.0 / 2000.0, 652.0 / 3000.0)
+let pad = ViewTransform.fitPadding * 2
+let expectedFit: CGFloat = min((1000 - pad) / 2000, (700 - pad) / 3000)
 check("fitScale 取较小边", nearlyEqual(t.fitScale, expectedFit, tolerance: 0.001),
       "得到 \(t.fitScale)，期望 \(expectedFit)")
 t.fit()
@@ -34,7 +35,7 @@ check("fit 后 scale 等于 fitScale", nearlyEqual(t.scale, expectedFit, toleran
 var small = ViewTransform(viewSize: CGSize(width: 1000, height: 700),
                           imageSize: CGSize(width: 100, height: 80))
 small.fit()
-check("小图也放大铺满可用高度", nearlyEqual(small.imageRect.height, 652, tolerance: 0.5),
+check("小图也放大铺满可用高度", nearlyEqual(small.imageRect.height, 700 - pad, tolerance: 0.5),
       "得到 \(small.imageRect.height)")
 check("小图放大后仍受 maxScale 约束", small.fitScale <= ViewTransform.maxScale,
       "得到 \(small.fitScale)")
@@ -300,6 +301,19 @@ check("组路径是父目录", groups.first?.folderPath == "/tmp/root",
 let singleGroup = PhotoCore.groupImages([URL(fileURLWithPath: "/tmp/only/x.jpg")])
 check("单文件夹只有一组", singleGroup.count == 1 && singleGroup.first?.indexes == [0])
 check("空数组没有组", PhotoCore.groupImages([]).isEmpty)
+
+check("删除中间项后顺延到同位置", PhotoCore.indexAfterRemoving(2, from: 5) == 2)
+check("删除最后一项后退回上一条", PhotoCore.indexAfterRemoving(4, from: 5) == 3)
+check("删除唯一一项后无选中", PhotoCore.indexAfterRemoving(0, from: 1) == nil)
+check("删除第一项后仍是第一条", PhotoCore.indexAfterRemoving(0, from: 5) == 0)
+check("越界索引不返回选中", PhotoCore.indexAfterRemoving(9, from: 5) == nil)
+
+// 拖拽结束后的归属：废纸篓回 delete（源应用回收），访达回 move/copy（目标搬/拷），拒收回空
+check("废纸篓回 delete 时由本应用回收", PhotoCore.dragIntent(for: [.delete]) == .recycle)
+check("回 delete+move 时仍由本应用回收", PhotoCore.dragIntent(for: [.delete, .move]) == .recycle)
+check("访达回 move 时稍后校验原路径", PhotoCore.dragIntent(for: [.move]) == .verifyLater)
+check("访达回 copy 时稍后校验原路径", PhotoCore.dragIntent(for: [.copy]) == .verifyLater)
+check("目标拒收（空操作）时什么都不做", PhotoCore.dragIntent(for: []) == .none)
 
 print(failures == 0 ? "\n全部通过" : "\n失败 \(failures) 项")
 exit(failures == 0 ? 0 : 1)
