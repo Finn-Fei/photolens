@@ -259,22 +259,23 @@ final class FilmstripView: NSView, NSDraggingSource {
     }
 
     /// 组标题：折叠三角 + 「文件夹名 · 数量」，底部一条细分隔线
+    /// 字号策略：比工具栏按钮（13pt）小一号 → 12pt，三角指示符适配 10pt
     private func drawHeader(_ rect: NSRect, title: String, count: Int, collapsed: Bool) {
         let dim = NSColor(calibratedWhite: 0.58, alpha: 1)
         let triangle = collapsed ? "▸" : "▾"
         (triangle as NSString).draw(
             at: NSPoint(x: rect.minX + 4, y: rect.minY + 5),
-            withAttributes: [.font: NSFont.systemFont(ofSize: 9, weight: .bold),
+            withAttributes: [.font: NSFont.systemFont(ofSize: 10, weight: .bold),
                              .foregroundColor: dim])
 
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = .byTruncatingMiddle
         let text = "\(title) · \(count)"
         (text as NSString).draw(
-            with: NSRect(x: rect.minX + 16, y: rect.minY + 4,
-                         width: rect.width - 20, height: rect.height - 6),
+            with: NSRect(x: rect.minX + 18, y: rect.minY + 4,
+                         width: rect.width - 22, height: rect.height - 6),
             options: [.usesLineFragmentOrigin],
-            attributes: [.font: NSFont.systemFont(ofSize: 10, weight: .medium),
+            attributes: [.font: NSFont.systemFont(ofSize: 12, weight: .medium),
                          .foregroundColor: dim,
                          .paragraphStyle: paragraph],
             context: nil)
@@ -1659,6 +1660,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         )
         let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
         window.title = appVersion.isEmpty ? "Photo Lens" : "Photo Lens \(appVersion)"
+        // 系统标题是统一字号，做不到「应用名大、版本号小」——隐藏系统标题，
+        // 在标题栏放自绘富文本标签：应用名 13pt 粗体 + 版本号 11pt 灰色
+        window.titleVisibility = .hidden
+        if let titlebar = window.standardWindowButton(.closeButton)?.superview {
+            let titleText = NSMutableAttributedString(string: "Photo Lens ", attributes: [
+                .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+                .foregroundColor: NSColor.labelColor
+            ])
+            if !appVersion.isEmpty {
+                titleText.append(NSAttributedString(string: appVersion, attributes: [
+                    .font: NSFont.systemFont(ofSize: 11, weight: .regular),
+                    .foregroundColor: NSColor.secondaryLabelColor
+                ]))
+            }
+            let titleLabel = NSTextField(labelWithAttributedString: titleText)
+            titleLabel.sizeToFit()
+            titleLabel.frame.origin = NSPoint(
+                x: (titlebar.bounds.width - titleLabel.frame.width) / 2,
+                y: (titlebar.bounds.height - titleLabel.frame.height) / 2)
+            titleLabel.autoresizingMask = [.minXMargin, .maxXMargin]
+            titlebar.addSubview(titleLabel)
+        }
         window.titlebarAppearsTransparent = true
         window.backgroundColor = NSColor(calibratedWhite: 0.055, alpha: 1)
         window.appearance = NSAppearance(named: .darkAqua)

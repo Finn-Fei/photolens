@@ -5,11 +5,11 @@
 [![Platform](https://img.shields.io/badge/macOS-13%2B-silver)](https://support.apple.com/HT201232)
 [![Architecture](https://img.shields.io/badge/Apple%20Silicon%20%2B%20Intel-ARM64%20%2F%20X86_64-black)](#)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-PhotoLens--1.1.2-green.svg)](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.1.2)
+[![Release](https://img.shields.io/badge/release-PhotoLens--1.1.3-green.svg)](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.1.3)
 
 一个用 Swift 从零写的 macOS 图片查看器，专治「系统预览用不顺手」。没有花里胡哨的功能，就是把看图这件事做对：滚轮对准你鼠标指的那个点缩放、按住左键拖动平移、左右并排对比两张图、按规则给画质打分。
 
-**快速下载 → [Releases](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.1.2)**
+**快速下载 → [Releases](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.1.3)**
 
 ![界面截图](docs/screenshot.png)
 
@@ -53,7 +53,13 @@
 
 ## 📝 更新记录
 
-版本号遵循软件正式名称，形如 `PhotoLens-1.1.2`。完整版本演进见 [CHANGELOG.md](CHANGELOG.md)，以下是最新条目。
+版本号遵循软件正式名称，形如 `PhotoLens-1.1.3`。完整版本演进见 [CHANGELOG.md](CHANGELOG.md)，以下是最新条目。
+
+### PhotoLens-1.1.3 — 2026-11-06
+
+**调整**
+- 组标题字体 10pt → 12pt（比工具栏按钮小一号），折叠三角 9pt → 10pt
+- 版本号改为标题栏自绘富文本：应用名 13pt 粗体 + 版本号 11pt 灰色
 
 ### PhotoLens-1.1.2 — 2026-11-06
 
