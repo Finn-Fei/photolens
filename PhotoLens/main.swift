@@ -861,8 +861,7 @@ final class ViewerController: NSViewController, FilmstripDelegate {
     private let zoomLabel = NSTextField(labelWithString: "")
     private static let appVersion: String =
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "未知版本"
-    private static let defaultHint =
-        "Photo Lens \(appVersion) · 滚轮缩放 · 拖动平移 · 按住 Z 放大镜 · ← → 切换"
+    private static let defaultHint = "滚轮缩放 · 拖动平移 · 按住 Z 放大镜 · ← → 切换"
     private let hintLabel = NSTextField(labelWithString: ViewerController.defaultHint)
     private var hintResetWork: DispatchWorkItem?
 
@@ -1658,7 +1657,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        window.title = "Photo Lens"
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+        window.title = appVersion.isEmpty ? "Photo Lens" : "Photo Lens \(appVersion)"
         window.titlebarAppearsTransparent = true
         window.backgroundColor = NSColor(calibratedWhite: 0.055, alpha: 1)
         window.appearance = NSAppearance(named: .darkAqua)
