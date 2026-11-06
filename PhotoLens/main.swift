@@ -33,7 +33,10 @@ final class ImageCache {
 
 final class ThumbnailStore {
     private let cache = NSCache<NSURL, NSImage>()
-    private var pending = Set<URL>()
+    /// 同一个 URL 可能被预取和绘制同时请求：把等待中的回调攒起来，完成后一起通知，
+    /// 否则后到的请求会拿不到回调，缩略图生成完了也没人重绘
+    private var pending: [URL: [() -> Void]] = [:]
+    private var failed = Set<URL>()
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "com.photolens.thumbnails",
                                       qos: .utility,
@@ -52,9 +55,17 @@ final class ThumbnailStore {
         if let hit = cache.object(forKey: key) { return hit }
 
         lock.lock()
-        let shouldStart = pending.insert(url).inserted
+        if failed.contains(url) {
+            lock.unlock()
+            return nil
+        }
+        if pending[url] != nil {
+            pending[url]?.append(onReady)
+            lock.unlock()
+            return nil
+        }
+        pending[url] = [onReady]
         lock.unlock()
-        guard shouldStart else { return nil }
 
         queue.async { [weak self] in
             guard let self else { return }
@@ -65,9 +76,10 @@ final class ThumbnailStore {
                                      cost: Int(thumb.size.width * thumb.size.height) * 4)
             }
             self.lock.lock()
-            self.pending.remove(url)
+            if thumb == nil { self.failed.insert(url) }
+            let waiters = self.pending.removeValue(forKey: url) ?? []
             self.lock.unlock()
-            DispatchQueue.main.async { onReady() }
+            DispatchQueue.main.async { waiters.forEach { $0() } }
         }
         return nil
     }
@@ -1249,8 +1261,8 @@ final class ViewerController: NSViewController, FilmstripDelegate {
             autoreleasepool {
                 let loaded = PhotoCore.loadDisplayImage(url, backingScale: scale)
                 DispatchQueue.main.async {
-                    guard let self else { return }
-                    guard self.compareToken == token, let loaded else {
+                    guard let self, self.compareToken == token else { return }
+                    guard let loaded else {
                         self.compareCanvas.showMessage("无法解码这张图片")
                         return
                     }

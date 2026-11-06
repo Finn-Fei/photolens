@@ -1,10 +1,41 @@
 # Photo Lens
 
-一个用 Swift + AppKit 手写的 macOS 图片查看器，专治「系统预览用不顺手」：滚轮对准指针缩放、按住拖动平移、左右并排对比两张图、按规则给画质打分。
+> 手写的 macOS 图片查看器 · Swift 5 + AppKit · 指针缩放 · 拖动平移 · 并排对比 · 画质评分
+
+[![Platform](https://img.shields.io/badge/macOS-13%2B-silver)](https://support.apple.com/HT201232)
+[![Architecture](https://img.shields.io/badge/Apple%20Silicon%20%2B%20Intel-ARM64%20%2F%20X86_64-black)](#)
+[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/badge/release-PhotoLens--1.0-green.svg)](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.0)
+
+一个用 Swift 从零写的 macOS 图片查看器，专治「系统预览用不顺手」。没有花里胡哨的功能，就是把看图这件事做对：滚轮对准你鼠标指的那个点缩放、按住左键拖动平移、左右并排对比两张图、按规则给画质打分。
+
+**快速下载 → [Releases](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.0)**
 
 ![界面截图](docs/screenshot.png)
 
-## 功能
+## ✨ 核心特性
+
+- 🎯 **指针为中心缩放** — 滚轮 / 触控板双指，鼠标指着哪里就缩放哪里，那个点始终不动
+- 🖐 **自然拖动平移** — 放大后按住左键拖，方向和你预期一致（屏幕坐标直接换算）
+- 🔍 **并排对比模式** — 下拉任选两张，或直接从左侧列表拖一张到对比栏替换
+- 📊 **规则型画质评分** — 分辨率 / 锐度 / 曝光 / 对比 / 色彩 五项加权，显示在信息面板
+- 🎨 **玻璃风格两侧箭头** — 主视图两侧半透明按钮，鼠标悬停才高亮
+- 🔎 **放大镜** — 按住 `Z` 跟随鼠标，2 倍放大看细节
+
+## 🧠 技术栈
+
+| 层 | 技术 |
+|---|---|
+| 语言 | Swift 5 |
+| UI | AppKit（纯手写，无 Storyboard） |
+| 图片解码 | ImageIO + CoreImage + CIContext 全局复用 |
+| 缩放/平移数学 | 纯数学模型 `ViewTransform`（无 UI 依赖，可单测） |
+| 缓存 | NSCache 图片 3 张 / 240MB + 缩略图 300 张 / 48MB |
+| 预取 | GCD utility 队列后台解码前后邻图 |
+| 签名 | ad-hoc（本地编译即签） |
+| 构建 | `xcrun swiftc` + `lipo` 合成通用二进制 |
+
+## 📦 功能清单
 
 - **指针为中心的缩放**：滚轮 / 触控板双指滚动，缩放时鼠标下的那个点保持不动；捏合手势同样支持
 - **拖动平移**：放大后按住左键拖拽；未放大时不做无意义拖动
@@ -19,15 +50,77 @@
 - **100% 真实像素**：按屏幕 backingScale 换算，100% 时 1 个图像像素 = 1 个物理像素
 - **性能**：NSCache 图片缓存 + 前后邻图后台预取，翻图无需等待；缩略图独立缓存且有上限
 
-## 系统要求
+## 📝 更新记录
 
-- macOS 13 或更高
-- 发布包是通用二进制，Apple 芯片和 Intel Mac 都能跑
+版本号遵循软件正式名称，形如 `PhotoLens-1.0`。
 
-## 安装
+### PhotoLens-1.0 — 2026-11-06（首个正式发布版）
 
-1. 下载 Releases 里的 `PhotoLens-x.y-universal.zip`，解压
-2. 把 `PhotoLens.app` 拖进「应用程序」
+**修复与打磨**
+- 列表缩略图首次打开时卡片是空的，直到点一下才整列显示（后台生成完成的回调只通知了预取那一侧，真正负责绘制的请求被当成"已在处理中"丢掉了回调）
+- 单图时点「对比」会把当前显示清成一句提示（改为底部临时提示条，保持画面不变）
+- 从列表外拖图进对比栏后，下拉框仍高亮一个不对应的旧条目（载入外部图片时清空选中）
+- 列表拖拽结束后可能被当成一次点击（拖拽会话结束时显式清除按下索引）
+
+**发布工程**
+- 通用二进制：arm64 + x86_64 分别编译后 `lipo` 合并，Apple 芯片和 Intel 都能跑
+- `build.sh` 一键构建 + 可选打包 `dist/PhotoLens-<版本>-universal.zip`
+- 34 项单元测试覆盖缩放/平移/夹紧数学、Retina 像素语义、元信息、缩略图上限、画质评分、另存写盘、六种排序规则
+- 完整文档：README、MIT LICENSE、.gitignore、项目截图
+
+### 内部版本（Photo Lens 0.x，未对外发布）
+
+按时间线记录从原型到 1.0 的完整演进：
+
+#### v0.1 — 初始原型（Cocoa + NSImageView）
+- 基础窗口显示图片
+- 滚轮以窗口中心缩放（不是指针中心）
+- 左键拖动只取单次事件位移，不能持续平移
+- 红绿灯与工具栏重叠（fullSizeContentView 使内容延伸到标题栏）
+- 无缩略图列表、无预取、无缓存
+
+#### v0.2 — 交互核心重做
+- 滚轮/触控板以**鼠标指针位置**为锚点缩放（缩放时鼠标下的点不动）
+- 拖动平移改为逐次累加（`transform.pan(dx:dy:)`），放大后持续拖动流畅
+- 布局修复：去掉 `fullSizeContentView`
+- 新增左侧缩略图列表（**阻塞解码、无缓存上限**——大目录打开会卡几秒，列表滚到底系统开始吃内存）
+- 主视图两侧玻璃箭头按钮
+
+#### v0.3 — 信息面板与右键菜单
+- 信息面板被画布盖住（画布 addSubview 顺序反了，调整 add 顺序 + NSTextView 实际排版高度计算）
+- 右键菜单：复制图片、复制文件路径、打开文件所在路径
+- 100% 缩放换算说明（Retina backingScale）
+- 信息面板增加完整文件路径
+
+#### v0.4 — 性能、对比、评分
+- **邻图预取**：前后各一张在 utility 队列后台解码，翻图无需等待
+- **缩略图异步生成**：后台队列 + NSCache 300 张/48MB 上限
+- **图片 NSCache**：3 张 / 240MB，复用刚翻过去那张
+- 放大镜：按住 `Z` 跟随鼠标 2 倍放大
+- 对比模式按钮（下拉选择任意两张并排）
+- 画质评分（启发式：分辨率/锐度/曝光/对比/色彩，权重 0.30/0.20/0.20/0.18/0.12）
+- 另存 JPEG / PNG
+- **评分初版把夜景判差**：曝光用「亮度均值接近 125」→ 改为按过曝/死黑比例判定，校准后分布 7.0–9.2
+
+#### v0.5 — 拖拽语义重写
+- **从列表拖到对比栏完全没反应**（CanvasView 从未 `registerForDraggedTypes([.fileURL])`，拖放处理从没被调用过）
+- **拖拽逻辑死锁**（用户敏锐指出：`mouseDown` 立刻触发选中 → 主图已变成目标图 → 同图保护拒绝 → 永远无法通过拖动实现对比）→ 彻底重写：
+  - `mouseDown` 只记录位置，不触发选中
+  - 位移超过 4pt 阈值才进入拖拽
+  - `mouseUp` 且无拖拽会话才算点击
+  - 同图保护仅在主图自动切换时生效
+- 拖拽结束后主动清空按下索引，防止后续 `mouseUp` 误触发
+- **列表排序按钮**：6 种规则（名称 A→Z/Z→A、修改时间新→旧/旧→新、文件大小大→小/小→大），UserDefaults 持久化
+
+## 💻 系统要求
+
+- **macOS 13 或更高**
+- 发布包是通用二进制，Apple 芯片（M 系列）和 Intel Mac 都能跑
+
+## 🚀 安装
+
+1. 下载 [Releases](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.0) 里的 `PhotoLens-1.0-universal.zip`
+2. 解压，把 `PhotoLens.app` 拖进「应用程序」
 3. **首次打开请右键 → 打开**（本程序没有 Apple 开发者签名，直接双击会被 Gatekeeper 拦下）
 
 如果提示「已损坏」或「无法验证开发者」，在终端执行：
@@ -36,7 +129,7 @@
 xattr -dr com.apple.quarantine /Applications/PhotoLens.app
 ```
 
-## 从源码构建
+## 🛠 从源码构建
 
 需要 Xcode Command Line Tools（`xcode-select --install`）。
 
@@ -47,7 +140,7 @@ xattr -dr com.apple.quarantine /Applications/PhotoLens.app
 
 构建过程全部在本机完成：两套架构分别编译后 `lipo` 合并，图标由 `PhotoLens/make_icon.swift` 生成，最后 ad-hoc 签名。
 
-## 运行单元测试
+## 🧪 运行单元测试
 
 34 项断言覆盖缩放/平移/夹紧数学、Retina 像素语义、元信息、缩略图上限、画质评分、另存写盘、六种排序规则：
 
@@ -58,7 +151,7 @@ xcrun swiftc -swift-version 5 -target arm64-apple-macos13.0 \
 /tmp/photolens-tests
 ```
 
-## 快捷键
+## ⌨️ 快捷键
 
 | 按键 | 作用 |
 | --- | --- |
@@ -74,13 +167,14 @@ xcrun swiftc -swift-version 5 -target arm64-apple-macos13.0 \
 | `Esc` | 退出全屏 |
 | `⌘O` / `⇧⌘O` | 打开文件夹 / 打开图片 |
 
-## 已知限制
+## ⚠️ 已知限制
 
 - 旋转只对当前画面生效，不写回文件，也不进缓存，切走再回来会恢复原方向
 - 画质评分是按像素统计的启发式规则，适合横向比较，不等同专业评测
 - 未签名、未公证，首次打开需要右键或在终端去掉隔离属性
+- 依赖系统沙盒能力，未经过 Developer ID 公证
 
-## 目录结构
+## 📁 目录结构
 
 ```
 PhotoLens/
@@ -89,9 +183,15 @@ PhotoLens/
   Tests/main.swift  单元测试
   make_icon.swift   图标生成脚本
   Info.plist        Bundle 配置
+docs/
+  screenshot.png    README 配图
 build.sh            一键构建 / 发布
 ```
 
-## 许可
+## 📄 许可
 
 MIT，见 [LICENSE](LICENSE)。
+
+---
+
+Photo Lens · 手写 · 用得顺心
