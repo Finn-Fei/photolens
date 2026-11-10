@@ -155,7 +155,7 @@
 **发布工程**
 - 通用二进制：arm64 + x86_64 分别编译后 `lipo` 合并，Apple 芯片和 Intel 都能跑
 - `build.sh` 一键构建 + 可选打包 `dist/PhotoLens-<版本>-universal.zip`
-- 34 项单元测试覆盖缩放/平移/夹紧数学、Retina 像素语义、元信息、缩略图上限、画质评分、另存写盘、六种排序规则
+- 61 项单元测试覆盖缩放/平移/夹紧数学、Retina 像素语义、元信息、缩略图上限、画质评分、另存写盘、六种排序规则、评分与旋转边界
 - 完整文档：README、MIT LICENSE、.gitignore、项目截图
 
 ### 内部版本（Photo Lens 0.x，未对外发布）
@@ -264,7 +264,7 @@ xattr -dr com.apple.quarantine /Applications/PhotoLens.app
 
 ## 🧪 运行单元测试
 
-56 项断言覆盖缩放/平移/夹紧数学、Retina 像素语义、元信息、缩略图上限、画质评分、另存写盘、六种排序规则、文件夹分组、填满缩放、删除后选中索引、拖拽结束归属：
+61 项断言覆盖缩放/平移/夹紧数学、Retina 像素语义、元信息、缩略图上限、画质评分、另存写盘、六种排序规则、文件夹分组、填满缩放、删除后选中索引、拖拽结束归属、评分与旋转边界（高调图 / 透明图 / 旋转往返 / 旋转后重适配）：
 
 ```bash
 xcrun swiftc -swift-version 5 -target arm64-apple-macos13.0 \

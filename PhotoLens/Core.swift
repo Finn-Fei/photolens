@@ -331,9 +331,10 @@ extension PhotoCore {
 
         if let stats = pixelStatistics(cg) {
             let std = stats.std
-            // 夜景图整体偏暗是正常表现，用「高光溢出 / 暗部死黑」而不是平均亮度来判曝光
+            // 夜景图整体偏暗是正常表现，用「高光溢出 / 暗部死黑」而不是平均亮度来判曝光；
+            // 高光侧封顶 4 分：白底产品图、文档扫描、雪景的大面积高光不该把曝光直接判成 0
             exposureScore = max(0, min(10,
-                10 - max(0, stats.clippedHigh - 0.005) * 120
+                10 - min(4.0, max(0, stats.clippedHigh - 0.02) * 40)
                    - max(0, stats.clippedLow - 0.08) * 40))
             contrastScore = max(0, min(10, 10 - abs(std - 50) / 6))
             sharpnessScore = max(0, min(10, stats.laplacianVariance / 1000 * 10))
@@ -376,17 +377,24 @@ extension PhotoCore {
         let pixels = buffer.assumingMemoryBound(to: UInt8.self)
 
         var luminance = [Double](repeating: 0, count: width * height)
+        var visible = [Bool](repeating: false, count: width * height)
+        var visibleCount = 0
         var saturationSum = 0.0
         var clipped = 0
         var crushed = 0
         for y in 0..<height {
             for x in 0..<width {
                 let offset = ((y * width) + x) * 4
+                // 透明像素不参与任何统计：去背人像、图标的透明区不是「死黑」
+                if pixels[offset + 3] < 26 { continue }
                 let r = Double(pixels[offset])
                 let g = Double(pixels[offset + 1])
                 let b = Double(pixels[offset + 2])
                 let luma = 0.299 * r + 0.587 * g + 0.114 * b
-                luminance[y * width + x] = luma
+                let index = y * width + x
+                luminance[index] = luma
+                visible[index] = true
+                visibleCount += 1
                 let maxChannel = max(r, g, b)
                 let minChannel = min(r, g, b)
                 if maxChannel > 10 { saturationSum += (maxChannel - minChannel) / maxChannel }
@@ -394,11 +402,17 @@ extension PhotoCore {
                 if luma < 8 { crushed += 1 }
             }
         }
+        guard visibleCount > 0 else { return nil }
+        let count = Double(visibleCount)
 
-        let mean = luminance.reduce(0, +) / Double(luminance.count)
+        var lumaSum = 0.0
+        for index in 0..<luminance.count where visible[index] { lumaSum += luminance[index] }
+        let mean = lumaSum / count
         var variance = 0.0
-        for value in luminance { variance += (value - mean) * (value - mean) }
-        variance /= Double(luminance.count)
+        for index in 0..<luminance.count where visible[index] {
+            variance += (luminance[index] - mean) * (luminance[index] - mean)
+        }
+        variance /= count
 
         var laplacianSum = 0.0
         var laplacianSquareSum = 0.0
@@ -407,6 +421,9 @@ extension PhotoCore {
             for y in 1..<(height - 1) {
                 for x in 1..<(width - 1) {
                     let index = y * width + x
+                    // 只有中心与四邻都不透明时才参与锐度统计，避免透明边界被当成边缘
+                    guard visible[index], visible[index - 1], visible[index + 1],
+                          visible[index - width], visible[index + width] else { continue }
                     let value = 4 * luminance[index]
                         - luminance[index - 1] - luminance[index + 1]
                         - luminance[index - width] - luminance[index + width]
@@ -421,10 +438,10 @@ extension PhotoCore {
             ? laplacianSquareSum / laplacianCount - laplacianMean * laplacianMean : 0
 
         return PixelStats(std: sqrt(max(0, variance)),
-                          clippedHigh: Double(clipped) / Double(luminance.count),
-                          clippedLow: Double(crushed) / Double(luminance.count),
+                          clippedHigh: Double(clipped) / count,
+                          clippedLow: Double(crushed) / count,
                           laplacianVariance: laplacianVariance,
-                          saturation: saturationSum / Double(luminance.count))
+                          saturation: saturationSum / count)
     }
 }
 
@@ -512,6 +529,15 @@ struct ViewTransform {
         let limitY = max(0, (height - viewSize.height) / 2)
         offset.x = min(max(offset.x, -limitX), limitX)
         offset.y = min(max(offset.y, -limitY), limitY)
+    }
+
+    /// 图像尺寸变化（旋转）后的视口策略：原本是适配显示就按新尺寸重新适配，否则只做边界夹取
+    mutating func afterImageSizeChange(wasFitted: Bool, fillMode: Bool = false) {
+        if wasFitted {
+            if fillMode { fill() } else { fit() }
+        } else {
+            clamp()
+        }
     }
 
     /// 图像在视图坐标系中的绘制矩形

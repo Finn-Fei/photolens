@@ -315,5 +315,83 @@ check("访达回 move 时稍后校验原路径", PhotoCore.dragIntent(for: [.mov
 check("访达回 copy 时稍后校验原路径", PhotoCore.dragIntent(for: [.copy]) == .verifyLater)
 check("目标拒收（空操作）时什么都不做", PhotoCore.dragIntent(for: []) == .none)
 
+// MARK: 12. 评分与旋转的边界回归
+
+func makeRGBImage(_ width: Int, _ height: Int, _ fill: (CGContext) -> Void) -> CGImage? {
+    guard let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                              bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+    else { return nil }
+    fill(ctx)
+    return ctx.makeImage()
+}
+
+func resampled(_ image: CGImage, _ width: Int, _ height: Int) -> [UInt8]? {
+    guard let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                              bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+          let buffer = ctx.data else { return nil }
+    ctx.interpolationQuality = .high
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    let p = buffer.assumingMemoryBound(to: UInt8.self)
+    return (0..<(width * height * 4)).map { p[$0] }
+}
+
+func exposureScore(_ cg: CGImage) -> Double {
+    PhotoCore.assessQuality(cg).items.first { $0.name == "曝光" }?.score ?? -1
+}
+
+// 高调图（灰底 + 10% 面积纯白）代表白底产品图、文档扫描：大面积高光是有意的，不该判成曝光失败
+if let highKey = makeRGBImage(1000, 1000, { ctx in
+    ctx.setFillColor(CGColor(red: 128 / 255.0, green: 128 / 255.0, blue: 128 / 255.0, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: 1000, height: 1000))
+    ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 900, width: 1000, height: 100))
+}) {
+    let score = exposureScore(highKey)
+    check("高调图曝光不被判死", score >= 6.0, "得到 \(String(format: "%.2f", score))")
+}
+
+// 半透明 PNG 代表去背人像、图标：透明区不是死黑，不该拖垮曝光
+if let cutout = makeRGBImage(1000, 1000, { ctx in
+    ctx.setFillColor(CGColor(red: 128 / 255.0, green: 128 / 255.0, blue: 128 / 255.0, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 400, width: 1000, height: 600))
+}) {
+    let score = exposureScore(cutout)
+    check("透明区不计入死黑", score >= 6.0, "得到 \(String(format: "%.2f", score))")
+}
+
+// 顺时针再逆时针往返：尺寸必须回归，画面不得变形
+if let source = makeRGBImage(1200, 800, { ctx in
+    ctx.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 700, width: 100, height: 100))
+    ctx.setFillColor(CGColor(red: 0, green: 0.5, blue: 1, alpha: 1))
+    ctx.fill(CGRect(x: 600, y: 300, width: 500, height: 400))
+}),
+   let clockwise = PhotoCore.rotateCGImage(source, clockwise: true),
+   let back = PhotoCore.rotateCGImage(clockwise, clockwise: false) {
+    check("往返旋转尺寸回归", back.width == 1200 && back.height == 800,
+          "得到 \(back.width)x\(back.height)")
+    if let a = resampled(source, 5, 5), let b = resampled(back, 5, 5) {
+        let maxDiff = zip(a, b).map { Int($0) >= Int($1) ? Int($0) - Int($1) : Int($1) - Int($0) }
+            .max() ?? 255
+        check("往返旋转无插值损失", maxDiff <= 1, "最大通道差 \(maxDiff)")
+    } else {
+        check("往返旋转可重采样", false)
+    }
+} else {
+    check("往返旋转可执行", false)
+}
+
+// 适配模式下旋转：新尺寸必须重新适配，否则画面会越出视口被裁
+var rotated = ViewTransform(viewSize: CGSize(width: 800, height: 600),
+                            imageSize: CGSize(width: 1500, height: 1000))
+rotated.fit()
+rotated.imageSize = CGSize(width: 1000, height: 1500)
+rotated.afterImageSizeChange(wasFitted: true)
+check("旋转后重新适配不越出视口",
+      rotated.imageSize.height * rotated.scale <= 600.0 + 0.5,
+      "高度 \(rotated.imageSize.height * rotated.scale)")
+
 print(failures == 0 ? "\n全部通过" : "\n失败 \(failures) 项")
 exit(failures == 0 ? 0 : 1)

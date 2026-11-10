@@ -636,7 +636,8 @@ final class CanvasView: NSView {
         image = newImage
         cgImage = cg
         transform.imageSize = newImage.size
-        transform.clamp()
+        // 尺寸变了：原本适配显示就按新尺寸重新适配，放大状态只做边界夹取
+        transform.afterImageSizeChange(wasFitted: isFitted, fillMode: fillMode)
         needsDisplay = true
         onScaleChange?(transform.scale)
     }
