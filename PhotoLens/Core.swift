@@ -158,6 +158,45 @@ enum PhotoCore {
         return .none
     }
 
+    // MARK: - 搜索
+
+    /// 按文件名子串过滤，返回原始 urls 数组里的位置。空串返回全部位置。
+    /// 大小写不敏感、不做分词，单纯 substring。
+    static func filteredIndices(_ urls: [URL], query: String) -> [Int] {
+        let q = query.trimmingCharacters(in: .whitespaces)
+        guard !q.isEmpty else { return urls.indices.map { $0 } }
+        return urls.indices.filter { i in
+            urls[i].lastPathComponent.localizedCaseInsensitiveContains(q)
+        }
+    }
+
+    /// 分组 + 过滤组合：只保留有匹配项的组，组头 count 只算该组内匹配的，
+    /// 组内 photo 行只出匹配的索引（仍是原 urls 的位置）。
+    /// 返回 `(entries, totalFiltered)` —— totalFiltered 方便外层显示「找到 N 个」。
+    /// 空 query 由调用方直接走常规重建（`rebuildStripEntries`），不走这里。
+    static func groupedEntries(with urls: [URL],
+                               query: String,
+                               collapsed: Set<String>) -> (entries: [PhotoLensSearchEntry], total: Int) {
+        let q = query.trimmingCharacters(in: .whitespaces)
+        assert(!q.isEmpty, "空 query 应走常规重建，避免两个分支逻辑漂移")
+        let allMatches = filteredIndices(urls, query: q)
+        guard !urls.isEmpty else { return ([], 0) }
+
+        let groups = groupImages(urls)
+        var out: [PhotoLensSearchEntry] = []
+        for g in groups {
+            let matchedInGroup = g.indexes.filter { allMatches.contains($0) }
+            guard !matchedInGroup.isEmpty else { continue }
+            out.append(.header(path: g.folderPath, title: g.name,
+                               count: matchedInGroup.count,
+                               collapsed: collapsed.contains(g.folderPath)))
+            if !collapsed.contains(g.folderPath) {
+                out.append(contentsOf: matchedInGroup.map { .photo($0) })
+            }
+        }
+        return (out, allMatches.count)
+    }
+
     /// 加载图片并按 EXIF 方向摆正；size 归一化为「1 点 = 1/backingScale 像素」，并附带画质评分
     static func loadDisplayImage(_ url: URL, backingScale: CGFloat) -> LoadedImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
@@ -548,4 +587,12 @@ struct ViewTransform {
                       y: viewSize.height / 2 - height / 2 + offset.y,
                       width: width, height: height)
     }
+}
+
+// MARK: - 搜索条目（与 FilmstripEntry 同构但定义在 Core 方便纯函数测试）
+
+/// 搜索 / 分组后仍保留「原 urls 的位置」这个语义，避免改完 urls 把索引体系打乱。
+enum PhotoLensSearchEntry {
+    case header(path: String, title: String, count: Int, collapsed: Bool)
+    case photo(Int)
 }

@@ -393,5 +393,90 @@ check("旋转后重新适配不越出视口",
       rotated.imageSize.height * rotated.scale <= 600.0 + 0.5,
       "高度 \(rotated.imageSize.height * rotated.scale)")
 
+// MARK: 13. 文件名搜索（filteredIndices）
+
+let searchSet = [
+    URL(fileURLWithPath: "/a/樱花飘落.png"),   // 0
+    URL(fileURLWithPath: "/a/樱桃.jpg"),        // 1
+    URL(fileURLWithPath: "/a/风景.jpeg"),       // 2
+    URL(fileURLWithPath: "/b/樱花绽放.PNG"),    // 3
+    URL(fileURLWithPath: "/b/cherry_blossom.jpg"), // 4
+    URL(fileURLWithPath: "/b/seaside.heic"),    // 5
+    URL(fileURLWithPath: "/c/sunset.jpg"),      // 6
+]
+
+let cherryIdx = PhotoCore.filteredIndices(searchSet, query: "樱")
+check("子串『樱』命中三个", cherryIdx == [0, 1, 3], "得到 \(cherryIdx)")
+
+let cherryEn = PhotoCore.filteredIndices(searchSet, query: "cherry")
+check("英文子串命中", cherryEn == [4], "得到 \(cherryEn)")
+
+let pngCase = PhotoCore.filteredIndices(searchSet, query: ".png")
+check("大小写不敏感（.png 命中 .PNG）", pngCase.contains(3), "得到 \(pngCase)")
+
+let empty = PhotoCore.filteredIndices(searchSet, query: "不存在的关键词xyz")
+check("空匹配返回空数组", empty.isEmpty, "得到 \(empty)")
+
+let blankTrim = PhotoCore.filteredIndices(searchSet, query: "  樱  ")
+check("query 首尾空格被 trim", blankTrim == [0, 1, 3], "得到 \(blankTrim)")
+
+let allOnEmpty = PhotoCore.filteredIndices(searchSet, query: "")
+check("空 query 返回全部位置", allOnEmpty.count == 7 && allOnEmpty.first == 0 && allOnEmpty.last == 6,
+      "得到 \(allOnEmpty)")
+
+let allOnWhitespace = PhotoCore.filteredIndices(searchSet, query: "   ")
+check("纯空格 query 被当作空处理", allOnWhitespace.count == 7, "得到 \(allOnWhitespace)")
+
+let emptyUrls = PhotoCore.filteredIndices([], query: "x")
+check("空 urls 空结果", emptyUrls.isEmpty)
+
+// MARK: 14. 分组 + 过滤组合（groupedEntries）
+
+let (se, total) = PhotoCore.groupedEntries(with: searchSet, query: "樱", collapsed: [])
+check("groupedEntries total 等于 filteredIndices 总数", total == 3, "得到 total=\(total)")
+
+var headersFound = 0
+var photosInA = 0
+var photosInB = 0
+for entry in se {
+    switch entry {
+    case .header(let path, let title, let count, let collapsed):
+        headersFound += 1
+        if path == "/a" {
+            check("组 a 头 count 只算匹配的 2 张", count == 2, "得到 \(count)")
+            check("组 a 头 title 正确", title == "a", "得到 \(title)")
+            check("组 a 未折叠", !collapsed)
+        } else if path == "/b" {
+            check("组 b 头 count 只算匹配的 1 张", count == 1, "得到 \(count)")
+        } else if path == "/c" {
+            check("组 c 不该出现（无匹配）", false, "组 c 意外出现在 entries 里")
+        }
+    case .photo(let i):
+        if searchSet[i].path.contains("/a/") { photosInA += 1 }
+        if searchSet[i].path.contains("/b/") { photosInB += 1 }
+        check("photo 索引仍是原 urls 位置", i >= 0 && i < 7, "索引越界 \(i)")
+    }
+}
+check("只有两个组头（a 和 b）", headersFound == 2, "得到 \(headersFound)")
+check("组 a 内两张匹配图", photosInA == 2, "得到 \(photosInA)")
+check("组 b 内一张匹配图", photosInB == 1, "得到 \(photosInB)")
+
+// 折叠某个组
+let (seCollapsed, _) = PhotoCore.groupedEntries(with: searchSet, query: "樱", collapsed: ["/a"])
+let headersCollapsed = seCollapsed.filter { if case .header = $0 { return true } else { return false } }.count
+let photosCollapsed = seCollapsed.filter { if case .photo = $0 { return true } else { return false } }.count
+check("折叠组 a 后只剩组头无 photo 行", photosCollapsed == 1, "得到 photo=\(photosCollapsed)")
+check("折叠组 a 后仍有两个组头", headersCollapsed == 2, "得到 header=\(headersCollapsed)")
+
+// 空匹配：entries 为空，total=0
+let (seNone, totalNone) = PhotoCore.groupedEntries(with: searchSet, query: "xyzxyz", collapsed: [])
+check("空匹配 entries 为空", seNone.isEmpty, "得到 \(seNone.count)")
+check("空匹配 total=0", totalNone == 0, "得到 \(totalNone)")
+
+// 空 urls
+let (seEmpty, totalEmpty) = PhotoCore.groupedEntries(with: [], query: "x", collapsed: [])
+check("空 urls entries 为空", seEmpty.isEmpty)
+check("空 urls total=0", totalEmpty == 0)
+
 print(failures == 0 ? "\n全部通过" : "\n失败 \(failures) 项")
 exit(failures == 0 ? 0 : 1)

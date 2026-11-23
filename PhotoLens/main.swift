@@ -936,6 +936,9 @@ final class CanvasView: NSView {
         let copyPathItem = NSMenuItem(title: "复制文件路径",
                                       action: #selector(copyFilePath), keyEquivalent: "")
         copyPathItem.target = self
+        let copyNameItem = NSMenuItem(title: "复制文件名",
+                                      action: #selector(copyFileName), keyEquivalent: "")
+        copyNameItem.target = self
         let revealItem = NSMenuItem(title: "打开文件所在位置",
                                     action: #selector(revealInFinder), keyEquivalent: "")
         revealItem.target = self
@@ -952,6 +955,7 @@ final class CanvasView: NSView {
 
         menu.addItem(copyItem)
         menu.addItem(copyPathItem)
+        menu.addItem(copyNameItem)
         menu.addItem(copyFileItem)
         menu.addItem(NSMenuItem.separator())
         menu.addItem(saveJpegItem)
@@ -1001,6 +1005,13 @@ final class CanvasView: NSView {
         pasteboard.setString(url.path, forType: .string)
     }
 
+    @objc private func copyFileName() {
+        guard let url = currentURL else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(url.lastPathComponent, forType: .string)
+    }
+
     @objc private func revealInFinder() {
         guard let url = currentURL else { return }
         NSWorkspace.shared.activateFileViewerSelecting([url])
@@ -1018,7 +1029,7 @@ final class CanvasView: NSView {
 
 // MARK: - 主控制器
 
-final class ViewerController: NSViewController, FilmstripDelegate {
+final class ViewerController: NSViewController, FilmstripDelegate, NSSearchFieldDelegate {
 
     private let topBar = NSView()
     private let bottomBar = NSView()
@@ -1060,6 +1071,18 @@ final class ViewerController: NSViewController, FilmstripDelegate {
     private var hintResetWork: DispatchWorkItem?
 
     private lazy var stripToggle = makeButton("列表", action: #selector(toggleFilmstrip))
+    private let searchBar = NSView()
+    private let searchField = NSSearchField(frame: .zero)
+    private lazy var searchToggle: NSButton = {
+        let symbol = NSImage(systemSymbolName: "magnifyingglass",
+                             accessibilityDescription: "搜索") ?? NSImage()
+        let b = NSButton(image: symbol, target: self, action: #selector(toggleSearch))
+        b.bezelStyle = .texturedRounded; b.controlSize = .small
+        b.toolTip = "按文件名搜索当前文件夹图片（⌘F）"
+        return b
+    }()
+    private var searchQuery: String = ""
+    private let searchBarHeight: CGFloat = 32
 
     private var urls: [URL] = []
     private var currentIndex = -1
@@ -1106,6 +1129,7 @@ final class ViewerController: NSViewController, FilmstripDelegate {
 
         buildTopBar()
         buildBottomBar()
+        buildSearchBar()
         buildFilmstrip()
         buildCanvas()
         view.addSubview(canvas)
@@ -1157,16 +1181,23 @@ final class ViewerController: NSViewController, FilmstripDelegate {
         let topHeight = Self.topBarHeight
         let bottomHeight = Self.bottomBarHeight
         let stripW: CGFloat = stripVisible ? stripWidth : 0
+        let stripContentH = bounds.height - topHeight - bottomHeight
+        let searchOn = stripVisible && !searchBar.isHidden
+        let listH = stripContentH - (searchOn ? searchBarHeight : 0)
 
         topBar.frame = NSRect(x: 0, y: bounds.height - topHeight, width: bounds.width, height: topHeight)
         bottomBar.frame = NSRect(x: 0, y: 0, width: bounds.width, height: bottomHeight)
-        stripScroll.frame = NSRect(x: 0, y: bottomHeight, width: stripW,
-                                   height: bounds.height - topHeight - bottomHeight)
+        searchBar.frame = NSRect(x: 0, y: bottomHeight + listH,
+                                 width: stripW, height: searchBarHeight)
+        searchBar.isHidden = !searchOn
+        stripScroll.frame = NSRect(x: 0, y: bottomHeight,
+                                   width: stripW, height: listH)
         stripScroll.isHidden = !stripVisible
         let contentX: CGFloat = stripVisible ? stripW + 1 : 0
         let contentWidth = bounds.width - contentX
         let contentHeight = bounds.height - topHeight - bottomHeight
-        divider.frame = NSRect(x: stripW - 2, y: bottomHeight, width: 5, height: contentHeight)
+        divider.frame = NSRect(x: stripW - 2, y: bottomHeight,
+                               width: 5, height: contentHeight)
         divider.isHidden = !stripVisible
 
         if compareOn {
@@ -1241,6 +1272,7 @@ final class ViewerController: NSViewController, FilmstripDelegate {
             sortButton,
             groupToggle,
             collapseAllToggle,
+            searchToggle,
             makeButton("打开文件夹", action: #selector(chooseFolder)),
             makeButton("打开图片", action: #selector(chooseFiles)),
             spacer,
@@ -1315,6 +1347,31 @@ final class ViewerController: NSViewController, FilmstripDelegate {
             indexLabel.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
             indexLabel.widthAnchor.constraint(equalToConstant: 84)
         ])
+    }
+
+    private func buildSearchBar() {
+        searchBar.wantsLayer = true
+        searchBar.layer?.backgroundColor = NSColor(calibratedWhite: 0.10, alpha: 1).cgColor
+
+        searchField.placeholderString = "按文件名搜索（⌘F）"
+        searchField.isBordered = true
+        searchField.isBezeled = true
+        searchField.bezelStyle = .roundedBezel
+        searchField.drawsBackground = true
+        searchField.focusRingType = .none
+        searchField.delegate = self
+
+        searchField.translatesAutoresizingMaskIntoConstraints = false
+        searchBar.addSubview(searchField)
+        NSLayoutConstraint.activate([
+            searchField.leadingAnchor.constraint(equalTo: searchBar.leadingAnchor, constant: 6),
+            searchField.trailingAnchor.constraint(equalTo: searchBar.trailingAnchor, constant: -6),
+            searchField.centerYAnchor.constraint(equalTo: searchBar.centerYAnchor),
+            searchField.heightAnchor.constraint(equalToConstant: 22)
+        ])
+
+        searchBar.isHidden = true
+        view.addSubview(searchBar)
     }
 
     private func buildFilmstrip() {
@@ -1884,9 +1941,36 @@ final class ViewerController: NSViewController, FilmstripDelegate {
         strip.scrollToVisible(index: currentIndex)
     }
 
-    /// 按当前分组开关重建列表行模型，并重设列表文档高度
+    /// 按当前分组开关 + 搜索词重建列表行模型，并重设列表文档高度
+    /// 有搜索词时走 Core.filteredIndices / groupedEntries，entries 里的索引仍是原 urls 的位置，
+    /// 所以选图/删除/撤销都不需要动。
     private func rebuildStripEntries() {
-        if groupByFolder, !urls.isEmpty {
+        let q = searchQuery.trimmingCharacters(in: .whitespaces)
+        var newEntries: [FilmstripEntry]? = nil
+        var totalFiltered = -1
+
+        if !q.isEmpty {
+            if groupByFolder {
+                let (se, total) = PhotoCore.groupedEntries(with: urls, query: q, collapsed: collapsedGroups)
+                totalFiltered = total
+                newEntries = se.map { e in
+                    switch e {
+                    case .header(let path, let title, let count, let collapsed):
+                        return .header(path: path, title: title, count: count, collapsed: collapsed)
+                    case .photo(let i): return .photo(i)
+                    }
+                }
+            } else {
+                let idxs = PhotoCore.filteredIndices(urls, query: q)
+                totalFiltered = idxs.count
+                newEntries = idxs.map { .photo($0) }
+            }
+        }
+
+        if let filtered = newEntries {
+            strip.entries = filtered
+        } else if groupByFolder, !urls.isEmpty {
+            // 原始分组逻辑保持不变（无过滤）
             var entries: [FilmstripEntry] = []
             for group in PhotoCore.groupImages(urls) {
                 let collapsed = collapsedGroups.contains(group.folderPath)
@@ -1898,11 +1982,128 @@ final class ViewerController: NSViewController, FilmstripDelegate {
             }
             strip.entries = entries
         } else {
-            // 关闭分组：回到扁平列表，行为与早期版本一致
             strip.entries = nil
         }
         strip.frame = NSRect(x: 0, y: 0, width: stripScroll.frame.width,
                              height: strip.requiredHeight())
+
+        // 选中位置可能被过滤掉了：跳到过滤集里的第一个；空匹配则主图清空
+        applySearchSelection(totalFiltered: totalFiltered)
+    }
+
+    /// 搜索后选中正确的图：当前图在过滤集里就保留，否则跳到过滤集第一个，空匹配则清空主图
+    private func applySearchSelection(totalFiltered: Int) {
+        guard !urls.isEmpty else { return }
+        let q = searchQuery.trimmingCharacters(in: .whitespaces)
+        guard !q.isEmpty else {
+            // 空搜索：恢复选中（如果原来就有）
+            if currentIndex >= 0, urls.indices.contains(currentIndex) {
+                strip.selectedIndex = currentIndex
+                strip.scrollToVisible(index: currentIndex)
+            }
+            return
+        }
+        let filtered = PhotoCore.filteredIndices(urls, query: q)
+        guard !filtered.isEmpty else {
+            strip.selectedIndex = -1
+            strip.needsDisplay = true
+            showEmptySearchHint(q)
+            return
+        }
+        if !filtered.contains(currentIndex) {
+            let target = filtered.first ?? currentIndex
+            if let delegate = strip.delegate,
+               let c = view.window?.firstResponder, !(c is NSSearchField) {
+                delegate.filmstrip(strip, didSelect: target)
+            } else {
+                // 搜索字段持有 first responder 时，直接改选中不触发 didSelect，避免抢焦点
+                strip.selectedIndex = target
+                strip.scrollToVisible(index: target)
+            }
+        } else {
+            strip.selectedIndex = currentIndex
+            strip.scrollToVisible(index: currentIndex)
+        }
+    }
+
+    private func showEmptySearchHint(_ query: String) {
+        hintLabel.stringValue = "没有匹配「\(query)」的图片"
+        hintLabel.textColor = NSColor(calibratedWhite: 0.82, alpha: 1)
+        hintResetWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.hintLabel.stringValue = Self.defaultHint
+            self.hintLabel.textColor = NSColor(calibratedWhite: 0.38, alpha: 1)
+        }
+        hintResetWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
+    }
+
+    // MARK: - 搜索
+
+    @objc private func toggleSearch() {
+        if searchBar.isHidden {
+            openSearch()
+        } else {
+            closeSearch()
+        }
+    }
+
+    private func openSearch() {
+        searchBar.isHidden = false
+        searchToggle.state = .on
+        viewDidLayout()
+        // 稍后聚焦，等搜索行布局完成
+        DispatchQueue.main.async { [weak self] in
+            self?.view.window?.makeFirstResponder(self?.searchField)
+        }
+    }
+
+    private func closeSearch() {
+        searchBar.isHidden = true
+        searchToggle.state = .off
+        searchField.stringValue = ""
+        searchQuery = ""
+        viewDidLayout()
+        rebuildStripEntries()
+        view.window?.makeFirstResponder(canvas)
+    }
+
+    /// 其他地方想唤起搜索（⌘F / keyDown 全局处理）走这个，不走 toggleSearch
+    private func activateSearch() {
+        if searchBar.isHidden { openSearch() }
+        view.window?.makeFirstResponder(searchField)
+        searchField.selectText(nil)
+    }
+
+    /// NSSearchField 每次按键会触发
+    func controlTextDidChange(_ obj: Notification) {
+        guard obj.object as AnyObject === searchField else { return }
+        let new = searchField.stringValue
+        if new == searchQuery { return }
+        searchQuery = new
+        rebuildStripEntries()
+        // 底栏提示「找到 N 个」（空搜索就清掉）
+        let trimmed = new.trimmingCharacters(in: .whitespaces)
+        if !trimmed.isEmpty {
+            let total = PhotoCore.filteredIndices(urls, query: trimmed).count
+            hintLabel.stringValue = "搜索「\(trimmed)」— \(total) 个结果"
+            hintLabel.textColor = NSColor(calibratedWhite: 0.55, alpha: 1)
+        } else {
+            hintLabel.stringValue = Self.defaultHint
+            hintLabel.textColor = NSColor(calibratedWhite: 0.38, alpha: 1)
+        }
+    }
+
+    /// Esc 收起、Enter 让 first responder 回到画布（开始看图）
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            closeSearch(); return true
+        }
+        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            view.window?.makeFirstResponder(canvas); return true
+        }
+        return false
     }
 
     @objc func fitWindow() { canvas.fitToWindow() }
@@ -2137,6 +2338,15 @@ final class ViewerController: NSViewController, FilmstripDelegate {
     }
 
     private func handleKey(_ event: NSEvent) -> Bool {
+        // 搜索展开时 Esc 优先收起搜索，再全屏退出
+        if event.keyCode == 53, !searchBar.isHidden {
+            closeSearch(); return true
+        }
+        // ⌘F：唤起搜索（与单键 F「适配窗口」区分）
+        if event.modifierFlags.contains(.command),
+           event.charactersIgnoringModifiers?.lowercased() == "f" {
+            activateSearch(); return true
+        }
         switch event.keyCode {
         case 123: previousImage(); return true
         case 124: nextImage(); return true

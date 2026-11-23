@@ -1,26 +1,54 @@
 # 更新记录
 
-版本号遵循软件正式名称，形如 `PhotoLens-1.6`。本文件与 [README.md](README.md) 的「更新记录」章节保持同步。
+版本号遵循软件正式名称，形如 `PhotoLens-1.6`。本文件是更新记录的唯一来源，README 的「更新记录」章节只留一行指向这里，不再复制内容。
 
-## 版本 ↔ Git tag
+## 版本 ↔ Git tag / 发布
 
-| 版本 | Git tag | 日期 |
-| --- | --- | --- |
-| 1.8.3 | `PhotoLens-1.8.3` | 2026-11-10 |
-| 1.8.2 | `PhotoLens-1.8.2` | 2026-11-07 |
-| 1.8 / 1.7 | 未单独打 tag（改动并入 1.8.2 的提交） | 2026-11-07 |
-| 1.6 | `PhotoLens-1.6` | 2026-11-06 |
-| 1.5 | `PhotoLens-1.5` | 2026-11-06 |
-| 1.4 | `PhotoLens-1.4` | 2026-11-06 |
-| 1.3 | `PhotoLens-1.3` | 2026-11-06 |
-| 1.2 | `PhotoLens-1.2` | 2026-11-06 |
-| 1.1.3 | `PhotoLens-1.1.3` | 2026-11-06 |
-| 1.1.2 | `PhotoLens-1.1.2` | 2026-11-06 |
-| 1.1.1 | `PhotoLens-1.1.1` | 2026-11-06 |
-| 1.1 | `PhotoLens-1.1` | 2026-11-06 |
-| 1.0 | `PhotoLens-1.0` | 2026-11-06 |
+| 版本 | Git tag | Gitee Release | 功能提交 | 日期 |
+| --- | --- | --- | --- | --- |
+| 1.8.4 | `PhotoLens-1.8.4` | 待发布，附 `PhotoLens-1.8.4-universal.zip` | 待提交 | 2026-11-23 |
+| 1.8.3 | `PhotoLens-1.8.3` | [已发布](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.3)，附 `PhotoLens-1.8.3-universal.zip` | `68dc6bf` | 2026-11-10 |
+| 1.8.2 | `PhotoLens-1.8.2` | [已发布](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.2)，附 `PhotoLens-1.8.2-universal.zip` | `7b168bf` | 2026-11-07 |
+| 1.8 / 1.7 | 无 tag | 无独立 Release | `7b168bf` | 2026-11-07 |
+| 1.6 | `PhotoLens-1.6` | 已发布，附 `PhotoLens-1.6-universal.zip` | `75013d5` | 2026-11-06 |
+| 1.5 | `PhotoLens-1.5` | 已发布，附 `PhotoLens-1.5-universal.zip` | `382a336` | 2026-11-06 |
+| 1.4 | `PhotoLens-1.4` | 已发布，附 `PhotoLens-1.4-universal.zip` | `740fdde` | 2026-11-06 |
+| 1.3 | `PhotoLens-1.3` | 已发布，附 `PhotoLens-1.3-universal.zip` | `2270774` | 2026-11-06 |
+| 1.2 | `PhotoLens-1.2` | 已发布，附 `PhotoLens-1.2-universal.zip` | `6e4c1f3` | 2026-11-06 |
+| 1.1.3 | `PhotoLens-1.1.3` | 已发布，附 `PhotoLens-1.1.3-universal.zip` | `bfadd1d` | 2026-11-06 |
+| 1.1.2 | `PhotoLens-1.1.2` | 已发布，附 `PhotoLens-1.1.2-universal.zip` | `36dfcbb` | 2026-11-06 |
+| 1.1.1 | `PhotoLens-1.1.1` | 已发布，附 `PhotoLens-1.1.1-universal.zip` | `a32c261` | 2026-11-06 |
+| 1.1 | `PhotoLens-1.1` | 已发布，附 `PhotoLens-1.1-universal.zip` | `9c2b9d9` | 2026-11-06 |
+| 1.0 | `PhotoLens-1.0` | **无 Release**（Gitee Release 从 1.1 起，共 11 个） | `e94013d` | 2026-11-06 |
+
+> 1.7 / 1.8 的改动从未单独提交，全部并入 `7b168bf`（1.8.2）；因此没有独立 tag 与 Release。
+> 1.0 有 tag 与发布说明，但当时未在 Gitee 建 Release，是唯一「有 tag 无 Release」的版本。
+
+防漂移：`./check-release.sh` 校验 Info.plist / CHANGELOG 首条 / README / 最新 tag 四者版本一致，不一致则以非零码退出。
+
+## PhotoLens-1.8.4 — 2026-11-23
+
+**提交与发布**：功能提交 待提交；tag `PhotoLens-1.8.4`；Release 附 `PhotoLens-1.8.4-universal.zip`。
+
+### 新增
+- **顶栏搜索按钮 + ⌘F 快捷键**：放大镜图标（`NSImage("magnifyingglass")`）点按切换，列表栏正上方 32pt 搜索行展开/收起；Esc 收起、Enter 让 first responder 回到画布
+- **按文件名实时过滤**：大小写不敏感 substring，`urls` 数组本身不动，过滤只改 `entries`（选图/删除/撤销零改动）
+- **分组模式保留组头只露匹配项**：无匹配的组完全隐藏，组头 count 只算组内命中的
+- **空匹配主图清空 + 底栏提示**「没有匹配『xxx』」，3 秒后恢复默认
+
+### 修复
+- **Esc 与全屏冲突**：搜索展开时 Esc 优先收起搜索，收起后再进全屏退出逻辑
+
+### 新增（测试）
+- 10 条搜索纯函数单测：大小写不敏感子串、空 query 返回全部、空白 trim、分组+过滤、折叠组、空匹配、空 urls
+
+### 验证
+- 单测 **71/71**（原 61 + 新增 10）
+- 构建零告警；快照回归正常
 
 ## PhotoLens-1.8.3 — 2026-11-10
+
+**提交与发布**：功能提交 `68dc6bf`；tag `PhotoLens-1.8.3`；Release 附 `PhotoLens-1.8.3-universal.zip`。
 
 ### 修复
 - **高调图曝光被判死**：白底产品图、文档扫描、雪景等大面积高光本是有意为之，原算法把高光占比 > 0.5% 直接顶到 0 分。现在高光侧封顶 4 分、触发阈值提到 2%，不再因白色背景扣光
@@ -35,6 +63,8 @@
 - 构建零告警；快照回归正常
 
 ## PhotoLens-1.8.2 — 2026-11-07
+
+**提交与发布**：功能提交 `7b168bf`；tag `PhotoLens-1.8.2`；Release 附 `PhotoLens-1.8.2-universal.zip`。
 
 ### 修复
 - **拖到废纸篓没有删除（1.8 遗留）**：源应用把 `.delete` 列进允许的操作，系统（废纸篓）协商后回传 `.delete`，但 `draggingSession(_:endedAt:operation:)` 只清理状态、没有执行回收——按 AppKit 的约定，`.delete` 只是"目标同意这次删除"，实际搬运必须由源应用自己做。现在收到 `.delete` 就调用 `NSWorkspace.recycle`（可 ⌘Z 撤销），并从列表顺延选中
@@ -52,6 +82,8 @@
 
 ## PhotoLens-1.8 — 2026-11-07
 
+**提交与发布**：与 1.7 一起并入功能提交 `7b168bf`（1.8.2），未单独提交；无独立 tag 与 Release。
+
 ### 新增
 - **列表右键删除**：图片行右键弹出「移到废纸篓」，先弹确认框写明文件名与「文件进入废纸篓，可在访达中恢复」，确认后走系统 `NSWorkspace.recycle`（可恢复，不用 unlink）；删除后刷新列表、分组计数、对比下拉，删的若是当前主图则顺延到下一条（删最后一条退回上一条），列表删空显示「列表已空」
 - **删除后撤销**：文件菜单「撤销移到废纸篓」（⌘Z），用回收站返回的真实路径搬回原处并恢复选中；废纸篓里已被清空/改名则明确提示失败，不静默
@@ -67,6 +99,8 @@
 - 单测 51/51（新增 5 项：删除后选中索引顺延/回退/删空/越界）
 
 ## PhotoLens-1.7 — 2026-11-07
+
+**提交与发布**：与 1.8 一起并入功能提交 `7b168bf`（1.8.2），未单独提交；无独立 tag 与 Release。
 
 ### 新增
 - **列表栏宽度可拖动调整**：列表与主图之间加了一条分隔条，左右拖动即可改列表栏宽度（96–420pt，且主图至少保留 320pt），松手记入 `UserDefaults`，重启保留；列表栏隐藏时不显示分隔条
@@ -89,6 +123,8 @@
 
 ## PhotoLens-1.6 — 2026-11-06
 
+**提交与发布**：功能提交 `75013d5`；tag `PhotoLens-1.6`；Release 附 `PhotoLens-1.6-universal.zip`。
+
 ### 新增
 - **「设为默认看图工具」**（应用菜单）：一次把 JPG / JPEG / PNG / HEIC / HEIF / TIFF / GIF / BMP / WEBP / AVIF 的默认打开方式改为 Photo Lens；结果以读回的实际 handler 判定，未全部生效时在提示里给出 Finder 手动设置步骤
 - **Info.plist 补齐 `CFBundleDocumentTypes`**：由只声明 `public.image` 扩展为 10 个具体图片类型（`CFBundleTypeRole = Viewer`，`LSHandlerRank = Alternate`），Finder「打开方式」列表稳定出现 Photo Lens，「显示简介」里可选「始终以此方式打开」
@@ -105,6 +141,8 @@
 
 ## PhotoLens-1.5 — 2026-11-06
 
+**提交与发布**：功能提交 `382a336`；tag `PhotoLens-1.5`；Release 附 `PhotoLens-1.5-universal.zip`。
+
 ### 修复
 - **窗口变大后图片不再跟着变大，只有黑边变大**：`fitScale` 的 100% 硬上限使图片到达 1:1 后锁定，继续拉大窗口只增加四周黑边。适配模式改为允许放大（上限 `maxScale`），小图也会铺满画布，和系统预览一致
 - 验证：300px 小图在 1000×900 窗口下由「100%」变为「适合窗口 259%」，画布内无多余黑边
@@ -113,6 +151,8 @@
 - 需要 1:1 查看时仍用「100%」按钮 / `0` / `1`
 
 ## PhotoLens-1.4 — 2026-11-06
+
+**提交与发布**：功能提交 `740fdde`；tag `PhotoLens-1.4`；Release 附 `PhotoLens-1.4-universal.zip`。
 
 ### 新增
 - **窗口贴合图片比例**：打开文件夹 / 图片时按图片长宽比调整窗口尺寸（预留工具栏 46pt、底栏 30pt、列表栏 148pt 与 24pt 内边距），方图不再左右留大片黑边，行为接近系统预览
@@ -125,6 +165,8 @@
 
 ## PhotoLens-1.3 — 2026-11-06
 
+**提交与发布**：功能提交 `2270774`；tag `PhotoLens-1.3`；Release 附 `PhotoLens-1.3-universal.zip`。
+
 ### 新增
 - 「适配 / 填满」切换按钮（默认适配）：填满时图片等比放大铺满画布、超出部分裁切，可拖动查看；状态记忆，重启保留
 - 底栏缩放标签区分「适合窗口 xx%」与「填满窗口 xx%」
@@ -135,6 +177,8 @@
 
 ## PhotoLens-1.2 — 2026-11-06
 
+**提交与发布**：功能提交 `6e4c1f3`；tag `PhotoLens-1.2`；Release 附 `PhotoLens-1.2-universal.zip`。
+
 ### 新增
 - 「折叠全部」按钮：一键展开/折叠所有分组，仅分组模式下可用；全已折叠时点击则全部展开
 - 双击单张图片冷启动时，列表在窗口布局完成后兜底滚动定位到该图（此前滚动发生在布局完成前，定位无效）
@@ -144,11 +188,15 @@
 
 ## PhotoLens-1.1.3 — 2026-11-06
 
+**提交与发布**：功能提交 `bfadd1d`；tag `PhotoLens-1.1.3`；Release 附 `PhotoLens-1.1.3-universal.zip`。
+
 ### 调整
 - 分组模式组标题字体 10pt → **12pt**（比工具栏按钮小一号），折叠三角指示符 9pt → 10pt 适配
 - 版本号显示改为标题栏自绘富文本：「Photo Lens」13pt 粗体 + 版本号 11pt 灰色（系统标题是统一字号，做不到两种大小）
 
 ## PhotoLens-1.1.2 — 2026-11-06
+
+**提交与发布**：功能提交 `36dfcbb`；tag `PhotoLens-1.1.2`；Release 附 `PhotoLens-1.1.2-universal.zip`。
 
 ### 调整
 - 版本号从底栏挪到**窗口标题栏**：`Photo Lens 1.1.2`，底栏恢复为纯操作提示
@@ -156,10 +204,14 @@
 
 ## PhotoLens-1.1.1 — 2026-11-06
 
+**提交与发布**：功能提交 `a32c261`；tag `PhotoLens-1.1.1`；Release 附 `PhotoLens-1.1.1-universal.zip`。
+
 ### 新增
 - 界面显示版本号：底栏常驻 `Photo Lens 1.1.1 · …`，信息面板末尾「版本 Photo Lens 1.1.1」；读自 Bundle 的 Info.plist，随构建自动更新
 
 ## PhotoLens-1.1 — 2026-11-06
+
+**提交与发布**：功能提交 `9c2b9d9`；tag `PhotoLens-1.1`；Release 附 `PhotoLens-1.1-universal.zip`。
 
 ### 新增
 - 列表支持**按文件夹分组显示**：顶栏「分组」按钮切换（默认关闭，保持扁平列表），组标题显示「文件夹名 · 数量」，点击组标题可折叠/展开该组；每组的折叠状态单独持久化，重启保留
@@ -173,6 +225,8 @@
 - 新增 `PhotoCore.groupImages` 纯函数（按父目录分组，组内继承当前排序，组间按路径自然排序），单测从 34 项扩到 41 项
 
 ## PhotoLens-1.0 — 2026-11-06
+
+**提交与发布**：功能提交 `e94013d`；tag `PhotoLens-1.0`；**未创建 Gitee Release**（首个 Release 是 1.1）。
 
 首个正式发布版。通用二进制（arm64 + x86_64），Apple 芯片与 Intel 均可运行。
 
