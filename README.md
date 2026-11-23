@@ -5,11 +5,11 @@
 [![Platform](https://img.shields.io/badge/macOS-13%2B-silver)](https://support.apple.com/HT201232)
 [![Architecture](https://img.shields.io/badge/Apple%20Silicon%20%2B%20Intel-ARM64%20%2F%20X86_64-black)](#)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-PhotoLens--1.8.2-green.svg)](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.2)
+[![Release](https://img.shields.io/badge/release-PhotoLens--1.8.4-green.svg)](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.4)
 
 一个用 Swift 从零写的 macOS 图片查看器，专治「系统预览用不顺手」。没有花里胡哨的功能，就是把看图这件事做对：滚轮对准你鼠标指的那个点缩放、按住左键拖动平移、左右并排对比两张图、按规则给画质打分。
 
-**快速下载 → [Releases](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.2)**
+**快速下载 → [Releases](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.4)**
 
 ![界面截图](docs/screenshot.png)
 
@@ -57,181 +57,7 @@
 
 ## 📝 更新记录
 
-版本号遵循软件正式名称，形如 `PhotoLens-1.6`。完整版本演进见 [CHANGELOG.md](CHANGELOG.md)，以下是最新条目。
-
-### PhotoLens-1.8.2 — 2026-11-07
-
-**修复**
-- **拖到废纸篓不删除**：废纸篓会把 `.delete` 回传给源应用，而不是自己搬文件；1.8 的回调里没做回收，所以什么都没发生。现改为收到 `.delete` 即调用 `NSWorkspace.recycle`，可 ⌘Z 撤销
-
-**新增**
-- 选中图片按 `⌫`（或文件菜单「移到废纸篓…」）直接删除，与右键同一套确认框
-- `--dump-drag <图片>` 自检入口与 `/tmp/photolens-drag.log` 拖拽日志
-
-### PhotoLens-1.8 — 2026-11-07
-
-**新增**
-- **列表右键删除**：图片行右键「移到废纸篓」→ 确认框（含文件名）→ 系统回收站（可恢复），删除后刷新列表、分组计数与对比下拉，当前图被删则顺延到下一张
-- **撤销**：文件菜单「撤销移到废纸篓」（⌘Z），按回收站返回的真实路径搬回原处并恢复选中
-- **拖到访达 / 废纸篓**：列表项拖出时写文件 URL（Finder 按移动处理），拖动预览为卡片缩略图；拖拽结束 1 秒后校验原路径，文件不在则剔除条目并提示
-- **失效条目清理**：窗口重新激活时全量校验，外部改名/删除的照片不会留在列表里
-
-### PhotoLens-1.6 — 2026-11-06
-
-**新增**
-- **「设为默认看图工具」**（应用菜单）：一次设置 9 类图片的默认打开方式，结果以读回的实际 handler 判定；未全部生效时提示里附 Finder 手动设置步骤
-- **补齐 `CFBundleDocumentTypes`**：由只声明 `public.image` 扩展为 10 个具体图片类型（`Viewer` / `Alternate`），Finder「打开方式」列表稳定出现，「显示简介」可选「始终以此方式打开」
-
-**实测（macOS 27.2）**
-- 旧的 `LSSetDefaultRoleHandlerForContentType` 返回 `noErr` 却不生效，弃用；`NSWorkspace.setDefaultApplication(at:toOpen:)` 生效且无需用户确认，9 个类型读回全部为 `local.photolens.viewer`
-- `lsregister` 的 `claimed UTIs` 从 1 个（`public.image`）变为 10 个具体类型
-
-### PhotoLens-1.5 — 2026-11-06
-
-**修复**
-- **窗口变大后图片不再跟着变大，只有黑边变大**：适配模式的 100% 上限使图片到达 1:1 后锁定；改为允许放大，小图也铺满画布，与系统预览一致
-
-### PhotoLens-1.4 — 2026-11-06
-
-**新增**
-- **窗口贴合图片比例**：打开文件夹或图片时，按图片长宽比调整窗口尺寸（含工具栏、底栏、列表栏占位），图片四周只留 24pt 内边距，接近系统预览的行为
-- 窗口按屏幕可用区域 94% × 92% 封顶，并保持原中心点、夹取在屏幕内
-
-**说明**
-- 只在新图库载入时贴合一次；切换图片、旋转、缩放都不再改窗口尺寸
-- 「填满」模式下不调整窗口；极小图受最小窗口 760×540 限制仍会有边
-
-### PhotoLens-1.3 — 2026-11-06
-
-**新增**
-- 「适配 / 填满」切换按钮（默认适配）：填满时等比放大铺满画布、超出裁切，可拖动查看；状态记忆
-- 底栏区分「适合窗口 xx%」与「填满窗口 xx%」
-
-**修复**
-- 填满模式图片绘制超出画布边界、覆盖底栏与列表栏（绘制增加边界裁剪）
-
-### PhotoLens-1.2 — 2026-11-06
-
-**新增**
-- 「折叠全部」按钮：一键展开/折叠所有分组
-- 双击单张图片冷启动时，列表在布局完成后兜底滚动定位到该图
-
-**调整**
-- 定位到组内第一张图时组标题保持可见
-
-### PhotoLens-1.1.3 — 2026-11-06
-
-**调整**
-- 组标题字体 10pt → 12pt（比工具栏按钮小一号），折叠三角 9pt → 10pt
-- 版本号改为标题栏自绘富文本：应用名 13pt 粗体 + 版本号 11pt 灰色
-
-### PhotoLens-1.1.2 — 2026-11-06
-
-**调整**
-- 版本号从底栏挪到窗口标题栏（`Photo Lens 1.1.2`），底栏恢复为纯操作提示；信息面板（按 `I`）版本行保留
-
-### PhotoLens-1.1.1 — 2026-11-06
-
-**新增**
-- 界面显示版本号：底栏常驻显示 + 信息面板末尾版本行，读自 Info.plist 随构建自动更新
-
-### PhotoLens-1.1 — 2026-11-06
-
-**新增**
-- 列表支持**按文件夹分组显示**：顶栏「分组」按钮切换（默认关闭），组标题显示「文件夹名 · 数量」，点击组标题可折叠/展开该组，每组的折叠状态单独记忆，重启保留
-- **会话恢复升级**：除恢复上次打开的文件夹外，启动后自动定位到上次正在看的那张图
-
-**修复**
-- 恢复上次选中图片时路径比较未解析符号链接（`/tmp` 等软链路径下的图片永远匹配失败，总是回到列表第一张）
-
-### PhotoLens-1.0 — 2026-11-06（首个正式发布版）
-
-**修复与打磨**
-- 列表缩略图首次打开时卡片是空的，直到点一下才整列显示（后台生成完成的回调只通知了预取那一侧，真正负责绘制的请求被当成"已在处理中"丢掉了回调）
-- 单图时点「对比」会把当前显示清成一句提示（改为底部临时提示条，保持画面不变）
-- 从列表外拖图进对比栏后，下拉框仍高亮一个不对应的旧条目（载入外部图片时清空选中）
-- 列表拖拽结束后可能被当成一次点击（拖拽会话结束时显式清除按下索引）
-
-**发布工程**
-- 通用二进制：arm64 + x86_64 分别编译后 `lipo` 合并，Apple 芯片和 Intel 都能跑
-- `build.sh` 一键构建 + 可选打包 `dist/PhotoLens-<版本>-universal.zip`
-- 61 项单元测试覆盖缩放/平移/夹紧数学、Retina 像素语义、元信息、缩略图上限、画质评分、另存写盘、六种排序规则、评分与旋转边界
-- 完整文档：README、MIT LICENSE、.gitignore、项目截图
-
-### 内部版本（Photo Lens 0.x，未对外发布）
-
-按时间线记录从原型到 1.0 的完整演进：
-
-#### v0.1 — 初始原型（Cocoa + NSImageView）
-- 基础窗口显示图片
-- 滚轮以窗口中心缩放（不是指针中心）
-- 左键拖动只取单次事件位移，不能持续平移
-- 红绿灯与工具栏重叠（fullSizeContentView 使内容延伸到标题栏）
-- 无缩略图列表、无预取、无缓存
-
-#### v0.2 — 交互核心重做
-- 滚轮/触控板以**鼠标指针位置**为锚点缩放（缩放时鼠标下的点不动）
-- 拖动平移改为逐次累加（`transform.pan(dx:dy:)`），放大后持续拖动流畅
-- 布局修复：去掉 `fullSizeContentView`
-- 新增左侧缩略图列表（**阻塞解码、无缓存上限**——大目录打开会卡几秒，列表滚到底系统开始吃内存）
-- 主视图两侧玻璃箭头按钮
-
-#### v0.3 — 信息面板与右键菜单
-- 信息面板被画布盖住（画布 addSubview 顺序反了，调整 add 顺序 + NSTextView 实际排版高度计算）
-- 右键菜单：复制图片、复制文件路径、打开文件所在路径
-- 100% 缩放换算说明（Retina backingScale）
-- 信息面板增加完整文件路径
-
-#### v0.4 — 性能、对比、评分
-- **邻图预取**：前后各一张在 utility 队列后台解码，翻图无需等待
-- **缩略图异步生成**：后台队列 + NSCache 300 张/48MB 上限
-- **图片 NSCache**：3 张 / 240MB，复用刚翻过去那张
-- 放大镜：按住 `Z` 跟随鼠标 2 倍放大
-- 对比模式按钮（下拉选择任意两张并排）
-- 画质评分（启发式：分辨率/锐度/曝光/对比/色彩，权重 0.30/0.20/0.20/0.18/0.12）
-- 另存 JPEG / PNG
-- **评分初版把夜景判差**：曝光用「亮度均值接近 125」→ 改为按过曝/死黑比例判定，校准后分布 7.0–9.2
-
-#### v0.5 — 拖拽语义重写
-- **从列表拖到对比栏完全没反应**（CanvasView 从未 `registerForDraggedTypes([.fileURL])`，拖放处理从没被调用过）
-- **拖拽逻辑死锁**（用户敏锐指出：`mouseDown` 立刻触发选中 → 主图已变成目标图 → 同图保护拒绝 → 永远无法通过拖动实现对比）→ 彻底重写：
-  - `mouseDown` 只记录位置，不触发选中
-  - 位移超过 4pt 阈值才进入拖拽
-  - `mouseUp` 且无拖拽会话才算点击
-  - 同图保护仅在主图自动切换时生效
-- 拖拽结束后主动清空按下索引，防止后续 `mouseUp` 误触发
-- **列表排序按钮**：6 种规则（名称 A→Z/Z→A、修改时间新→旧/旧→新、文件大小大→小/小→大），UserDefaults 持久化
-
-#### v0.6 — 代码审查与缺陷修复
-代码审查阶段系统性检查画布、控制器、全局键盘监听：
-- 单图时点「对比」会把主图清成一句提示（`canvas.showMessage` 清空画面 → 改为底部临时提示条）
-- 空文件夹打开时同样清空画面（同上处理）
-- 从列表外拖图进对比栏后，下拉框仍高亮一个不对应的旧条目（载入外部图片时清空选中）
-- 列表拖拽结束后 mouseUp 可能误触发选中（拖拽会话结束回调里显式清除按下索引）
-- 清理死代码：未被读取的字段、从未触发的访问路径
-
-#### v0.7 — 缩略图回调丢失根因修复
-用户报告：打开软件，列表卡片都在但**卡片内缩略图是空的**；随便点击任意一张后，**整列缩略图同时出现**。
-
-根因：`ThumbnailStore.pending` 是 `Set<URL>`，只记录「已在处理中」。软件启动时预取请求先登记成功，紧随其后的绘制请求被当成「已在处理中」**回调直接丢失**。后台解码完成只触发了空回调，没人重绘 → 空卡片卡住。
-
-修复：`pending` 从 `Set<URL>` 改为 `[URL: [() -> Void]]`，所有等待回调方都登记，解码完成后一次性通知。
-
-#### v0.8 — 发布工程、单元测试与通用二进制
-从「开发调试」转向「可分发」：
-- **通用二进制构建链**：`build.sh` 分别编译 arm64/x86_64，`lipo` 合成，图标自动生成，最后 ad-hoc 签名
-- **Info.plist 规范化**：版本号 1.0、Bundle ID、最小系统 macOS 13.0
-- **单元测试覆盖到 34 项**：缩放/平移/夹紧数学、Retina 像素语义、元信息、缩略图上限、画质评分、另存写盘、六种排序规则
-- **快照验证机制**：环境变量 `PHOTOLENS_SNAPSHOT=<path>` 让 AppDelegate 将窗口内容离屏渲染为 PNG 后退出（回归测试用）
-- 清理 `.build/` 中间产物、临时 debug print，构建零告警
-
-#### v0.9 — 开源仓库准备
-- **源码仓库**：git init、README（初版）、MIT LICENSE、.gitignore
-- **项目截图**：中性渐变测试图 + 快照机制截取软件主界面
-- **图标生成脚本独立化**：`make_icon.swift` 抽离，单独生成 AppIcon.icns
-- **发布包**：首次打包 `dist/PhotoLens-1.0-universal.zip`（1.26 MB），解压直接运行验证
-- **Gitee 仓库元数据**：description、license=MIT、default_branch=main、homepage 指向 Release
-- **Gitee Release**：创建 v1.0、上传通用二进制附件、填写 Release Note
+版本号形如 `PhotoLens-1.8.4`，与 Git tag、Gitee Release 同名。完整版本演进、版本 ↔ tag ↔ Release 对照表见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 💻 系统要求
 
@@ -240,7 +66,7 @@
 
 ## 🚀 安装
 
-1. 下载 [Releases](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.2) 里的 `PhotoLens-1.8.2-universal.zip`
+1. 下载 [Releases](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.4) 里的 `PhotoLens-1.8.4-universal.zip`
 2. 解压，把 `PhotoLens.app` 拖进「应用程序」
 3. **首次打开请右键 → 打开**（本程序没有 Apple 开发者签名，直接双击会被 Gatekeeper 拦下）
 4. 想把 Photo Lens 设成默认识图软件：菜单栏「Photo Lens → 设为默认看图工具」；也可以右键任一图片 →「显示简介」→「打开方式」选 Photo Lens → 点「全部更改」
@@ -267,10 +93,8 @@ xattr -dr com.apple.quarantine /Applications/PhotoLens.app
 61 项断言覆盖缩放/平移/夹紧数学、Retina 像素语义、元信息、缩略图上限、画质评分、另存写盘、六种排序规则、文件夹分组、填满缩放、删除后选中索引、拖拽结束归属、评分与旋转边界（高调图 / 透明图 / 旋转往返 / 旋转后重适配）：
 
 ```bash
-xcrun swiftc -swift-version 5 -target arm64-apple-macos13.0 \
-  -o /tmp/photolens-tests PhotoLens/Core.swift PhotoLens/Tests/main.swift \
-  -framework Cocoa -framework ImageIO -framework CoreImage
-/tmp/photolens-tests
+./test.sh          # 跑单测，全部通过返回 0
+./check-release.sh # 校验 Info.plist / CHANGELOG / README / 最新 tag 版本一致
 ```
 
 ## ⌨️ 快捷键
@@ -309,6 +133,8 @@ PhotoLens/
 docs/
   screenshot.png    README 配图
 build.sh            一键构建 / 发布
+test.sh             单元测试
+check-release.sh    版本一致性校验
 ```
 
 ## 📄 许可
