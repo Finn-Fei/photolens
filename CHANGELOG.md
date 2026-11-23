@@ -6,7 +6,7 @@
 
 | 版本 | Git tag | Gitee Release | 功能提交 | 日期 |
 | --- | --- | --- | --- | --- |
-| 1.8.4 | `PhotoLens-1.8.4` | 待发布，附 `PhotoLens-1.8.4-universal.zip` | `23b78d5` | 2026-11-23 |
+| 1.8.4 | `PhotoLens-1.8.4` | [已发布](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.4)，附 `PhotoLens-1.8.4-universal.zip` | `23b78d5` | 2026-11-23 |
 | 1.8.3 | `PhotoLens-1.8.3` | [已发布](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.3)，附 `PhotoLens-1.8.3-universal.zip` | `68dc6bf` | 2026-11-10 |
 | 1.8.2 | `PhotoLens-1.8.2` | [已发布](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.2)，附 `PhotoLens-1.8.2-universal.zip` | `7b168bf` | 2026-11-07 |
 | 1.8 / 1.7 | 无 tag | 无独立 Release | `7b168bf` | 2026-11-07 |
