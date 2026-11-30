@@ -6,6 +6,7 @@
 
 | 版本 | Git tag | Gitee Release | 功能提交 | 日期 |
 | --- | --- | --- | --- | --- |
+| 1.8.5 | `PhotoLens-1.8.5` | 待发布 | 本次提交 | 2026-12-01 |
 | 1.8.4 | `PhotoLens-1.8.4` | [已发布](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.4)，附 `PhotoLens-1.8.4-universal.zip` | `23b78d5` | 2026-11-23 |
 | 1.8.3 | `PhotoLens-1.8.3` | [已发布](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.3)，附 `PhotoLens-1.8.3-universal.zip` | `68dc6bf` | 2026-11-10 |
 | 1.8.2 | `PhotoLens-1.8.2` | [已发布](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.2)，附 `PhotoLens-1.8.2-universal.zip` | `7b168bf` | 2026-11-07 |
@@ -26,6 +27,32 @@
 
 防漂移：`./check-release.sh` 校验 Info.plist / CHANGELOG 首条 / README / 最新 tag 四者版本一致，不一致则以非零码退出。
 
+## PhotoLens-1.8.5 — 2026-12-01
+
+**提交与发布**：审查修复批次；tag `PhotoLens-1.8.5`；Release 附 `PhotoLens-1.8.5-universal.zip`。
+
+**触发**：代码审查（审查报告结论 B+，2 严重 10 一般 6 建议）
+
+### 修复
+- **P0 · ⌘F 被「进入全屏」抢占**：菜单项 `key:"f"` 默认 modifierMask = `.command`（即 ⌘F），AppKit 菜单先于事件分发消费快捷键；全屏改 `⌃⌘F` 腾出 ⌘F 独占给搜索
+- **P2 · 另存为竞态 + 失败静默**：面板打开前快照 `cgImage`，闭包里用快照而非重新取当前图；`PhotoCore.save` 返回 Bool 检查后用 `NSAlert` 反馈
+- **P2 · 撤销只一步 + 跨图库语义错乱**：`lastTrashed` 单槽 → `trashStack` 数组（支持多步 LIFO 撤销）；切换图库时 `trashStack.removeAll()` 清空身份错位
+- **P2 · ThumbnailStore.failed 永不清除**：新增 `invalidate(url:)` 方法，`undoTrash` 恢复图片后调用让缩略图重新生成；`reset()` 方法供切换图库时清全部状态
+- **P2 · 对比画布缩放变化误重载主图**：删除 `buildCompareCanvas` 回调里从主画布复制过来的 `showImage(at:)` 行
+- **P2 · 调试日志进入发布版**：`DragLog` / `DragDump` / `--dump-drag` / `PHOTOLENS_SNAPSHOT` 全部包 `#if DEBUG`；发布版产物零 /tmp 写操作、全零调试入口
+- **P3 · 搜索 O(n²) 性能**：`allMatches` 从 `[Int]` 改 `Set<Int>`，`contains` 从 O(n) 降到 O(1)
+- **P3 · collectImages 递归无防护**：`FileManager.enumerator` 遍历中遇到符号链接目录时 `skipDescendants()`，避免 symlink loop 卡死
+- **N1 · 空匹配注释与实现矛盾**：注释和 CHANGELOG 之前误写「空匹配清空主图」，实际是刻意保留（搜索是视图层过滤器，清空会破坏 currentIndex 解耦设计）；修正文档承认保留主图语义
+
+### 已纳入审查但延后
+- 缓存 key 加 `contentModificationDate`（N9）：动 ImageCache 结构，量较大，下一轮单独做
+- UI 层零测试覆盖（S2）：属于架构级重构，不在本次修复范围内
+
+### 验证
+- 单测 **71/71**（Core.swift 纯函数层，全部通过）
+- 构建零告警；快照回归正常；check-release 全绿
+- 项目根目录扁平化：PhotoLens/ 中间层文件夹移除，源码+脚本+文档全部平铺在 git 仓库根
+
 ## PhotoLens-1.8.4 — 2026-11-23
 
 **提交与发布**：功能提交 `23b78d5`；tag `PhotoLens-1.8.4`；Release 附 `PhotoLens-1.8.4-universal.zip`。
@@ -34,7 +61,7 @@
 - **顶栏搜索按钮 + ⌘F 快捷键**：放大镜图标（`NSImage("magnifyingglass")`）点按切换，列表栏正上方 32pt 搜索行展开/收起；Esc 收起、Enter 让 first responder 回到画布
 - **按文件名实时过滤**：大小写不敏感 substring，`urls` 数组本身不动，过滤只改 `entries`（选图/删除/撤销零改动）
 - **分组模式保留组头只露匹配项**：无匹配的组完全隐藏，组头 count 只算组内命中的
-- **空匹配主图清空 + 底栏提示**「没有匹配『xxx』」，3 秒后恢复默认
+- **空匹配保留主图 + 底栏提示**「没有匹配『xxx』」，3 秒后恢复默认
 
 ### 修复
 - **Esc 与全屏冲突**：搜索展开时 Esc 优先收起搜索，收起后再进全屏退出逻辑

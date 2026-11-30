@@ -48,6 +48,24 @@ final class ThumbnailStore {
         cache.totalCostLimit = 48 * 1024 * 1024
     }
 
+    /// 文件恢复/覆写后调用，让缓存和 failed 标记失效，下次重新生成
+    func invalidate(url: URL) {
+        lock.lock()
+        failed.remove(url)
+        pending.removeValue(forKey: url)
+        lock.unlock()
+        cache.removeObject(forKey: url as NSURL)
+    }
+
+    /// 切换图库时清空所有状态
+    func reset() {
+        lock.lock()
+        failed.removeAll()
+        pending.removeAll()
+        lock.unlock()
+        cache.removeAllObjects()
+    }
+
     /// 命中则同步返回；未命中返回 nil，并在后台生成完成后回调
     @discardableResult
     func image(for url: URL, onReady: @escaping () -> Void) -> NSImage? {
@@ -154,6 +172,7 @@ final class GlassArrowButton: NSVisualEffectView {
     }
 }
 
+#if DEBUG
 // MARK: - 拖拽诊断日志
 
 /// 无法在本机合成鼠标事件时，靠它取证：用户拖一次，日志里能看到会话是否启动、
@@ -218,6 +237,7 @@ enum DragDump {
         board.releaseGlobally()
     }
 }
+#endif
 
 // MARK: - 列表 / 主图之间的拖拽分隔条
 
@@ -279,6 +299,9 @@ final class FilmstripView: NSView, NSDraggingSource {
 
     private let store = ThumbnailStore()
     private let inset: CGFloat = 10
+
+    func invalidateThumbnail(url: URL) { store.invalidate(url: url) }
+    func resetStore() { store.reset() }
     private let itemHeight: CGFloat = 92
     private let headerHeight: CGFloat = 24
     private let spacing: CGFloat = 10
@@ -440,7 +463,9 @@ final class FilmstripView: NSView, NSDraggingSource {
             pressIndex = flatIndex
         }
         pressPoint = point
+        #if DEBUG
         DragLog.write("mouseDown pressIndex=\(pressIndex) rows=\(rows.count)")
+        #endif
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -453,7 +478,9 @@ final class FilmstripView: NSView, NSDraggingSource {
 
         // 位移超过阈值：进入拖拽，且不触发选中
         let url = urls[pressIndex]
+        #if DEBUG
         DragLog.write("mouseDragged 进入拖拽 url=\(url.lastPathComponent) 距离=\(Int(distance))")
+        #endif
         let draggingImage = store.image(for: url, onReady: { [weak self] in
             self?.needsDisplay = true
         }) ?? placeholderDragImage()
@@ -465,7 +492,9 @@ final class FilmstripView: NSView, NSDraggingSource {
         let item = NSDraggingItem(pasteboardWriter: boardItem)
         let frame = photoRect(flatIndex: pressIndex)
         item.setDraggingFrame(frame, contents: draggingImage)
+        #if DEBUG
         DragLog.write("拖拽载荷 url=\(url.absoluteString) 帧=\(frame) 缩略图=\(draggingImage.size)")
+        #endif
         let session = beginDraggingSession(with: [item], event: event, source: self)
         session.animatesToStartingPositionsOnCancelOrFail = true
         draggingSession = session
@@ -475,14 +504,18 @@ final class FilmstripView: NSView, NSDraggingSource {
 
     /// 会话确实建立（能到这里就证明拖拽启动了，而不是被点击/滚动手势吃掉）
     func draggingSession(_ session: NSDraggingSession, willBeginAt screenPoint: NSPoint) {
+        #if DEBUG
         DragLog.write("willBeginAt 屏幕点=\(screenPoint) 项数=\(session.draggingPasteboard.pasteboardItems?.count ?? 0)")
+        #endif
     }
 
     /// 鼠标移动中记一行：只记第一次拖出窗口，用来区分「拖到废纸篓」与「没拖」
     func draggingSession(_ session: NSDraggingSession, movedTo screenPoint: NSPoint) {
         guard !loggedOutside, let window, !window.frame.contains(screenPoint) else { return }
         loggedOutside = true
+        #if DEBUG
         DragLog.write("movedTo 已拖出窗口 屏幕点=\(screenPoint)")
+        #endif
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -511,9 +544,11 @@ final class FilmstripView: NSView, NSDraggingSource {
         // 拖拽已经发生过，后续即使收到 mouseUp 也不能再算点击
         pressIndex = -1
         pressHeader = nil
+        #if DEBUG
         DragLog.write("endedAt operation=\(operation.rawValue)"
             + " 含 move=\(operation.contains(.move)) 含 delete=\(operation.contains(.delete))"
             + " 文件是否还在=\(draggingURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false)")
+        #endif
         if let url = draggingURL {
             draggingURL = nil
             delegate?.filmstrip(self, didFinishDragging: url, operation: operation)
@@ -570,7 +605,9 @@ final class FilmstripView: NSView, NSDraggingSource {
                          sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
         let mask: NSDragOperation = context == .outsideApplication
             ? FilmstripView.outsideOperationMask : .copy
+        #if DEBUG
         DragLog.write("sourceOperationMaskFor context=\(context == .outsideApplication ? "outside" : "inside") mask=\(mask.rawValue)")
+        #endif
         return mask
     }
 }
@@ -977,16 +1014,23 @@ final class CanvasView: NSView {
     @objc private func saveAsPNG() { saveAs(format: .png) }
 
     private func saveAs(format: SaveFormat) {
-        guard cgImage != nil, let window, let url = currentURL else { return }
+        guard let cg = cgImage, let window, let url = currentURL else { return }
         let panel = NSSavePanel()
         panel.canCreateDirectories = true
         panel.allowedContentTypes = [format == .jpeg ? UTType.jpeg : UTType.png]
         let base = url.deletingPathExtension().lastPathComponent
         panel.nameFieldStringValue = "\(base)（另存）.\(format.fileExtension)"
-        panel.beginSheetModal(for: window) { [weak self] response in
-            guard response == .OK, let target = panel.url, let cg = self?.cgImage else { return }
+        panel.beginSheetModal(for: window) { response in
+            guard response == .OK, let target = panel.url else { return }
             DispatchQueue.global(qos: .utility).async {
-                PhotoCore.save(cg, to: target, format: format)
+                let ok = PhotoCore.save(cg, to: target, format: format)
+                DispatchQueue.main.async {
+                    let alert = NSAlert()
+                    alert.messageText = ok ? "已保存" : "保存失败"
+                    alert.informativeText = target.lastPathComponent
+                    alert.alertStyle = ok ? .informational : .critical
+                    alert.runModal()
+                }
             }
         }
     }
@@ -1453,7 +1497,6 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
         compareCanvas.onBackingScaleChanged = { [weak self] scale in
             guard let self else { return }
             self.backingScale = scale
-            if self.currentIndex >= 0 { self.showImage(at: self.currentIndex) }
             if self.compareOn, self.compareIndex >= 0 { showCompare(at: self.compareIndex) }
         }
         compareCanvas.onKeyEvent = { [weak self] event in
@@ -1581,6 +1624,8 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
     private var pendingWindowFit = false
 
     private func setImages(_ list: [URL], startAt index: Int) {
+        trashStack.removeAll()
+        strip.resetStore()
         urls = list
         strip.urls = list
         rebuildStripEntries()
@@ -1987,11 +2032,11 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
         strip.frame = NSRect(x: 0, y: 0, width: stripScroll.frame.width,
                              height: strip.requiredHeight())
 
-        // 选中位置可能被过滤掉了：跳到过滤集里的第一个；空匹配则主图清空
+        // 选中位置可能被过滤掉了：跳到过滤集里的第一个；空匹配则保留主图 + 底栏提示
         applySearchSelection(totalFiltered: totalFiltered)
     }
 
-    /// 搜索后选中正确的图：当前图在过滤集里就保留，否则跳到过滤集第一个，空匹配则清空主图
+    /// 搜索后选中正确的图：当前图在过滤集里就保留，否则跳到过滤集第一个，空匹配则保留主图 + 底栏提示
     private func applySearchSelection(totalFiltered: Int) {
         guard !urls.isEmpty else { return }
         let q = searchQuery.trimmingCharacters(in: .whitespaces)
@@ -2173,8 +2218,8 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
 
     // MARK: 删除（废纸篓）
 
-    /// 上次删除记录，供「撤销移到废纸篓」把文件搬回原路径
-    private var lastTrashed: (original: URL, trash: URL, index: Int)?
+    /// 撤销栈：支持多步撤销；切换图库时清空
+    private var trashStack: [(original: URL, trash: URL, index: Int)] = []
 
     /// ⌫ / 菜单入口：删除当前显示的图片（与右键同一套确认框）
     @objc func trashCurrentImage() {
@@ -2212,8 +2257,10 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
                     self.showTransientHint("移到废纸篓失败：系统未返回废纸篓位置")
                     return
                 }
-                self.lastTrashed = (url, trashURL, index)
+                self.trashStack.append((url, trashURL, index))
+                #if DEBUG
                 DragLog.write("回收完成 原路径=\(url.path) 废纸篓位置=\(trashURL.path)")
+                #endif
                 self.removeFromList(url: url,
                                     hint: "已移到废纸篓：\(url.lastPathComponent)（⌘Z 可撤销）")
             }
@@ -2221,11 +2268,10 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
     }
 
     @objc func undoTrash(_ sender: Any?) {
-        guard let last = lastTrashed else {
+        guard let last = trashStack.popLast() else {
             showTransientHint("没有可撤销的删除")
             return
         }
-        lastTrashed = nil
         guard FileManager.default.fileExists(atPath: last.trash.path) else {
             showTransientHint("撤销失败：废纸篓里已找不到该文件")
             return
@@ -2236,6 +2282,7 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
             present(error, what: "撤销失败")
             return
         }
+        strip.invalidateThumbnail(url: last.original)
         let at = min(last.index, urls.count)
         urls.insert(last.original, at: at)
         reloadLists()
@@ -2248,7 +2295,9 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
         switch PhotoCore.dragIntent(for: operation) {
         case .recycle:
             // 废纸篓只把 .delete 回传：真正的回收必须由源应用执行（1.8 丢到这里导致「拖进废纸篓没反应」）
+            #if DEBUG
             DragLog.write("收到 .delete：由本应用执行回收 \(url.lastPathComponent)")
+            #endif
             guard let index = urls.firstIndex(of: url) else { return }
             guard FileManager.default.fileExists(atPath: url.path) else {
                 // 目标已把文件搬走：只清理列表
@@ -2386,6 +2435,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // 拖拽内容自检：只打印、不开窗口
+        #if DEBUG
         if let index = CommandLine.arguments.firstIndex(of: "--dump-drag"),
            index + 1 < CommandLine.arguments.count {
             DragDump.run(path: CommandLine.arguments[index + 1])
@@ -2393,6 +2443,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
         DragLog.reset()
+        #endif
         buildMenu()
 
         // 不再使用 fullSizeContentView，内容区自动避开左上角红绿灯按钮
@@ -2453,14 +2504,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         // 自检用：把窗口内容渲染成 PNG 后退出（不参与日常使用）
+        #if DEBUG
         if let snapshotPath = ProcessInfo.processInfo.environment["PHOTOLENS_SNAPSHOT"] {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
                 self.writeSnapshot(to: snapshotPath)
                 NSApp.terminate(nil)
             }
         }
+        #endif
     }
 
+    #if DEBUG
     private func writeSnapshot(to path: String) {
         guard let contentView = window.contentView,
               let rep = contentView.bitmapImageRepForCachingDisplay(in: contentView.bounds) else { return }
@@ -2468,6 +2522,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         try? rep.representation(using: .png, properties: [:])?
             .write(to: URL(fileURLWithPath: path))
     }
+    #endif
 
     func application(_ application: NSApplication, open urls: [URL]) {
         openPaths(urls.map { $0.path })
@@ -2593,7 +2648,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         add(to: viewMenu, title: "顺时针旋转", action: #selector(ViewerController.rotateClockwise), key: "r")
         add(to: viewMenu, title: "图片信息", action: #selector(ViewerController.toggleInfo), key: "i")
         viewMenu.addItem(NSMenuItem.separator())
-        add(to: viewMenu, title: "进入全屏", action: #selector(ViewerController.toggleFullScreen), key: "f")
+        add(to: viewMenu, title: "进入全屏", action: #selector(ViewerController.toggleFullScreen), key: "f", modifiers: [.command, .control])
         add(to: viewMenu, title: "上一张", action: #selector(ViewerController.previousImage), key: "[")
         add(to: viewMenu, title: "下一张", action: #selector(ViewerController.nextImage), key: "]")
         viewItem.submenu = viewMenu
@@ -2601,8 +2656,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSApp.mainMenu = mainMenu
     }
 
-    private func add(to menu: NSMenu, title: String, action: Selector, key: String) {
+    private func add(to menu: NSMenu, title: String, action: Selector, key: String, modifiers: NSEvent.ModifierFlags = []) {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        item.keyEquivalentModifierMask = modifiers.isEmpty ? [.command] : modifiers
         item.target = viewer
         menu.addItem(item)
     }

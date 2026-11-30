@@ -17,15 +17,22 @@ enum PhotoCore {
         imageExtensions.contains(url.pathExtension.lowercased())
     }
 
-    /// 递归收集文件夹内的图片，可指定排序规则
+    /// 递归收集文件夹内的图片，可指定排序规则；跳过符号链接目录避免环
     static func collectImages(in folder: URL, sort: PhotoSort = .nameAscending) -> [URL] {
         var result: [URL] = []
         guard let en = FileManager.default.enumerator(
             at: folder,
-            includingPropertiesForKeys: [.isRegularFileKey],
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
             options: [.skipsHiddenFiles, .skipsPackageDescendants]
         ) else { return [] }
-        for case let url as URL in en where isImageURL(url) {
+        for case let url as URL in en {
+            // 遇到符号链接目录跳过，避免 symlink loop 卡死
+            if let values = try? url.resourceValues(forKeys: [.isSymbolicLinkKey]),
+               values.isSymbolicLink == true {
+                en.skipDescendants()
+                continue
+            }
+            guard isImageURL(url) else { continue }
             result.append(url)
         }
         return sort.applied(to: result)
@@ -179,7 +186,7 @@ enum PhotoCore {
                                collapsed: Set<String>) -> (entries: [PhotoLensSearchEntry], total: Int) {
         let q = query.trimmingCharacters(in: .whitespaces)
         assert(!q.isEmpty, "空 query 应走常规重建，避免两个分支逻辑漂移")
-        let allMatches = filteredIndices(urls, query: q)
+        let allMatches = Set(filteredIndices(urls, query: q))
         guard !urls.isEmpty else { return ([], 0) }
 
         let groups = groupImages(urls)
