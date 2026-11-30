@@ -7,12 +7,12 @@ cd "$(dirname "$0")"
 
 APP="PhotoLens.app"
 BUILD=".build"
-VERSION=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" PhotoLens/Info.plist)
+VERSION=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" Info.plist)
 
 rm -rf "$BUILD" "$APP"
 mkdir -p "$BUILD" "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
-SOURCES=(PhotoLens/Core.swift PhotoLens/main.swift)
+SOURCES=(Core.swift main.swift)
 FRAMEWORKS=(-framework Cocoa -framework ImageIO -framework CoreImage)
 
 echo "编译 arm64…"
@@ -25,10 +25,10 @@ xcrun swiftc -O -swift-version 5 -target x86_64-apple-macos13.0 \
 
 lipo -create "$BUILD/PhotoLens_arm64" "$BUILD/PhotoLens_x86_64" \
     -output "$APP/Contents/MacOS/PhotoLens"
-cp PhotoLens/Info.plist "$APP/Contents/Info.plist"
+cp Info.plist "$APP/Contents/Info.plist"
 
 echo "生成图标…"
-xcrun swiftc -O -swift-version 5 -o "$BUILD/make_icon" PhotoLens/make_icon.swift -framework Cocoa
+xcrun swiftc -O -swift-version 5 -o "$BUILD/make_icon" make_icon.swift -framework Cocoa
 "$BUILD/make_icon" "$BUILD/AppIcon.iconset" > /dev/null
 iconutil -c icns "$BUILD/AppIcon.iconset" -o "$APP/Contents/Resources/AppIcon.icns"
 

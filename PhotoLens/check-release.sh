@@ -9,7 +9,7 @@ report() { printf '%-28s %s\n' "$1" "$2"; }
 bad() { printf '%-28s %s  ← 不一致\n' "$1" "$2"; fail=1; }
 
 # 1. Info.plist 里的 Bundle 版本
-plist=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" PhotoLens/Info.plist 2>/dev/null | tr -d '[:space:]')
+plist=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Info.plist 2>/dev/null | tr -d '[:space:]')
 report "Info.plist" "${plist:-<读取失败>}"
 [ -n "$plist" ] || fail=1
 
