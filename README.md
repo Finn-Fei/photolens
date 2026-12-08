@@ -5,11 +5,11 @@
 [![Platform](https://img.shields.io/badge/macOS-13%2B-silver)](https://support.apple.com/HT201232)
 [![Architecture](https://img.shields.io/badge/Apple%20Silicon%20%2B%20Intel-ARM64%20%2F%20X86_64-black)](#)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-PhotoLens--1.8.5-green.svg)](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.5)
+[![Release](https://img.shields.io/badge/release-PhotoLens--1.8.6-green.svg)](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.6)
 
 一个用 Swift 从零写的 macOS 图片查看器，专治「系统预览用不顺手」。没有花里胡哨的功能，就是把看图这件事做对：滚轮对准你鼠标指的那个点缩放、按住左键拖动平移、左右并排对比两张图、按规则给画质打分。
 
-**快速下载 → [Releases](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.5)**
+**快速下载 → [Releases](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.6)**
 
 ![界面截图](docs/screenshot.png)
 
@@ -57,7 +57,7 @@
 
 ## 📝 更新记录
 
-版本号形如 `PhotoLens-1.8.5`，与 Git tag、Gitee Release 同名。完整版本演进、版本 ↔ tag ↔ Release 对照表见 [CHANGELOG.md](CHANGELOG.md)。
+版本号形如 `PhotoLens-1.8.6`，与 Git tag、Gitee Release 同名。完整版本演进、版本 ↔ tag ↔ Release 对照表见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 💻 系统要求
 
@@ -66,7 +66,7 @@
 
 ## 🚀 安装
 
-1. 下载 [Releases](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.5) 里的 `PhotoLens-1.8.5-universal.zip`
+1. 下载 [Releases](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.6) 里的 `PhotoLens-1.8.6-universal.zip`
 2. 解压，把 `PhotoLens.app` 拖进「应用程序」
 3. **首次打开请右键 → 打开**（本程序没有 Apple 开发者签名，直接双击会被 Gatekeeper 拦下）
 4. 想把 Photo Lens 设成默认识图软件：菜单栏「Photo Lens → 设为默认看图工具」；也可以右键任一图片 →「显示简介」→「打开方式」选 Photo Lens → 点「全部更改」

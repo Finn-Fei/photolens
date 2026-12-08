@@ -6,7 +6,8 @@
 
 | 版本 | Git tag | Gitee Release | 功能提交 | 日期 |
 | --- | --- | --- | --- | --- |
-| 1.8.5 | `PhotoLens-1.8.5` | 待发布 | 本次提交 | 2026-12-01 |
+| 1.8.6 | `PhotoLens-1.8.6` | 待发布 | 本次提交 | 2026-12-08 |
+| 1.8.5 | `PhotoLens-1.8.5` | [已发布](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.5)，附 `PhotoLens-1.8.5-universal.zip` | `6d92f2b` | 2026-12-01 |
 | 1.8.4 | `PhotoLens-1.8.4` | [已发布](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.4)，附 `PhotoLens-1.8.4-universal.zip` | `23b78d5` | 2026-11-23 |
 | 1.8.3 | `PhotoLens-1.8.3` | [已发布](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.3)，附 `PhotoLens-1.8.3-universal.zip` | `68dc6bf` | 2026-11-10 |
 | 1.8.2 | `PhotoLens-1.8.2` | [已发布](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.2)，附 `PhotoLens-1.8.2-universal.zip` | `7b168bf` | 2026-11-07 |
@@ -26,6 +27,46 @@
 > 1.0 有 tag 与发布说明，但当时未在 Gitee 建 Release，是唯一「有 tag 无 Release」的版本。
 
 防漂移：`./check-release.sh` 校验 Info.plist / CHANGELOG 首条 / README / 最新 tag 四者版本一致，不一致则以非零码退出。
+
+## PhotoLens-1.8.6 — 2026-12-08
+
+**触发**：完整复审报告（4 严重 8 一般 6 建议），首次引入图库世代与 URL 身份不变量。
+
+### 修复
+- **S1 · P0：异步加载回填错图库/空列表 + 另存写错图**
+  - 新增 `galleryGeneration`：`setImages` / `removeFromList` 时递增，异步回调三重校验（世代 + 索引 + URL + token）全部成立才写回
+  - CanvasView 加 `decodedURL` 属性：像素就绪前为 nil，只有 `present` 成功才设；`saveAs` 必须 `decodedURL != nil && currentURL == decodedURL`（异步窗口期 guard）
+  - `removeFromList` 删空时 `currentIndex = -1` + `canvas.showMessage("列表已空")`，确保旧回调即使绕过世代校验也没地方写
+- **S2 · P0：隐藏列表后 ⌘F 抢焦点给隐藏控件**：`openSearch()` 前置检查 `!stripVisible`，自动恢复 `stripVisible = true` + 保存状态 + 按钮状态 + `viewDidLayout()`，再开搜索栏 + 聚焦
+- **S3 · P0：撤销失败丢记录 + 异步回收回调跨图库写错索引**
+  - 新增 `galleryID: UUID`：每次 `setImages` 换一个；`trash()` 里先 capture `sourceGalleryID`，异步回收回调 guard `self.galleryID == sourceGalleryID`，不成立就静默丢弃
+  - `TrashRecord` struct 带 `galleryID` 字段；`undoTrash` 用 `lastIndex(where: galleryID == galleryID)` 找当前图库最新记录
+  - 失败保留：`undoTrash` 在 `moveItem` 失败时 **return 但不移除记录**，用户解决冲突后可重试
+  - 不可恢复才移除：废纸篓文件不存在时（用户手动删了）才 remove 记录
+- **N1 · P1：ThumbnailStore invalidate 后旧任务仍写回**
+  - 新增 `generations: [URL: UInt64]`：`invalidate(url:)` 递增对应 URL 的世代；后台任务完成前 guard `self.generations[url] == generation`，不成立则丢弃结果 + 通知等待者重绘
+  - `reset()` 也遍历所有键递增，让全量清空后旧任务自然失效
+  - invalidate/reset 现在主动通知 pending waiters（原来 waiters 会卡住直到超时）
+- **N3 · P1：collectImages 过度跳过所有符号链接**
+  - 撤回上一轮「所有符号链接 skipDescendants」的过度修复
+  - 修正为：只对**符号链接目录** skipDescendants（避免环）；**符号链接文件**纳入图库按扩展名判断
+  - 普通条目加 `isRegularFile == true` guard（排除名为 `xxx.png` 的目录）
+  - Foundation 默认枚举本就不会追随目录软链成环；本轮修复解决了软链图片丢失的同时保留了环防护
+- **N2 · P2：ImageCache key 只含 path+scale，同路径覆写显示旧图**：key 加入 `contentModificationDate` (ms) + `fileSize`；外部覆写后 mtime 变 → 旧 key 自动失效 → 重新加载
+- **N9 · P2：搜索 firstResponder 判断用 NSSearchField 类型**：AppKit 实际 firstResponder 是 field editor（NSTextView），`searchField.currentEditor() != nil` 更准确
+
+### 架构改进
+- 异步状态统一加世代模型：ViewerController 有 `galleryGeneration`（视图身份）+ `galleryID`（撤销栈身份）；ThumbnailStore 有 `generations`（URL 级身份）。三个独立世代分别防错，不交叉污染
+
+### 延后项
+- S4 UI 层零测试覆盖（结构性，量大）
+- N4 "未生效：无"提示矛盾（触发概率极低）
+- N5/N7/N8 重复过滤 / reloadLists 清空对比 / 主线程同步枚举（可后续优化）
+- M1-M6 控制器拆分 / 硬编码常量集中 / Swift 6 并发（版本目标）
+
+### 验证
+- 单测 71/71；构建零告警；check-release 全绿
+- 探针复核（对比上一轮）：`symlinkImageFile included=true`（已修正）；`emptyAfterLoad 空列表不再显示旧图`（世代校验生效）；`openSearch 在 stripVisible=false 时自动恢复`
 
 ## PhotoLens-1.8.5 — 2026-12-01
 

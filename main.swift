@@ -17,7 +17,11 @@ final class ImageCache {
     }
 
     private func key(_ url: URL, _ scale: CGFloat) -> NSString {
-        "\(url.path)|\(Int(scale * 100))" as NSString
+        // path + scale 不够：同路径文件被外部覆写后缓存仍是旧图
+        let attrs = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+        let mtime = Int64((attrs?.contentModificationDate?.timeIntervalSince1970 ?? 0) * 1000)
+        let size = attrs?.fileSize ?? 0
+        return "\(url.path)|\(Int(scale * 100))|\(mtime)|\(size)" as NSString
     }
 
     func image(for url: URL, scale: CGFloat) -> LoadedImage? {
@@ -37,6 +41,8 @@ final class ThumbnailStore {
     /// 否则后到的请求会拿不到回调，缩略图生成完了也没人重绘
     private var pending: [URL: [() -> Void]] = [:]
     private var failed = Set<URL>()
+    /// 每个 URL 的世代：invalidate 时递增，后台任务完成后校验，防止旧任务写回 invalidate 后的缓存
+    private var generations: [URL: UInt64] = [:]
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "com.photolens.thumbnails",
                                       qos: .utility,
@@ -51,19 +57,25 @@ final class ThumbnailStore {
     /// 文件恢复/覆写后调用，让缓存和 failed 标记失效，下次重新生成
     func invalidate(url: URL) {
         lock.lock()
+        generations[url, default: 0] &+= 1
         failed.remove(url)
-        pending.removeValue(forKey: url)
+        let waiters = pending.removeValue(forKey: url) ?? []
         lock.unlock()
         cache.removeObject(forKey: url as NSURL)
+        // 等待者可能包括已取消的，但空回调安全
+        DispatchQueue.main.async { waiters.forEach { $0() } }
     }
 
     /// 切换图库时清空所有状态
     func reset() {
         lock.lock()
+        for key in generations.keys { generations[key, default: 0] &+= 1 }
         failed.removeAll()
+        let waiters = pending.values.flatMap { $0 }
         pending.removeAll()
         lock.unlock()
         cache.removeAllObjects()
+        DispatchQueue.main.async { waiters.forEach { $0() } }
     }
 
     /// 命中则同步返回；未命中返回 nil，并在后台生成完成后回调
@@ -83,18 +95,26 @@ final class ThumbnailStore {
             return nil
         }
         pending[url] = [onReady]
+        let generation = generations[url, default: 0]
         lock.unlock()
 
         queue.async { [weak self] in
             guard let self else { return }
             let thumb = PhotoCore.thumbnailImage(for: url, maxPixel: 220)
-            if let thumb {
-                self.cache.setObject(thumb,
-                                     forKey: key,
-                                     cost: Int(thumb.size.width * thumb.size.height) * 4)
-            }
             self.lock.lock()
-            if thumb == nil { self.failed.insert(url) }
+            // invalidate 已递增过世代：旧结果丢弃，waiters 交给 invalidate 已通知过
+            guard self.generations[url, default: 0] == generation else {
+                let staleWaiters = self.pending.removeValue(forKey: url) ?? []
+                self.lock.unlock()
+                DispatchQueue.main.async { staleWaiters.forEach { $0() } }
+                return
+            }
+            if let thumb {
+                self.cache.setObject(thumb, forKey: key,
+                                     cost: Int(thumb.size.width * thumb.size.height) * 4)
+            } else {
+                self.failed.insert(url)
+            }
             let waiters = self.pending.removeValue(forKey: url) ?? []
             self.lock.unlock()
             DispatchQueue.main.async { waiters.forEach { $0() } }
@@ -621,6 +641,9 @@ final class CanvasView: NSView {
 
     private(set) var image: NSImage?
     private(set) var cgImage: CGImage?
+    /// 当前像素真正属于哪张图（与 currentURL 解耦：currentURL 可能是"正在加载"的目标，
+    /// decodedURL 只有像素确实就绪后才设）
+    var decodedURL: URL?
     private(set) var isFitted = true
 
     private var transform = ViewTransform()
@@ -662,9 +685,10 @@ final class CanvasView: NSView {
 
     required init?(coder: NSCoder) { fatalError("不支持 Storyboard") }
 
-    func present(image newImage: NSImage, cg: CGImage?) {
+    func present(image newImage: NSImage, cg: CGImage?, decodedURL: URL?) {
         image = newImage
         cgImage = cg
+        self.decodedURL = decodedURL
         transform.imageSize = newImage.size
         fitToWindow()
     }
@@ -682,6 +706,8 @@ final class CanvasView: NSView {
     func showMessage(_ text: String) {
         image = nil
         cgImage = nil
+        decodedURL = nil
+        currentURL = nil
         message = text
         canGoPrevious = false
         canGoNext = false
@@ -1014,11 +1040,14 @@ final class CanvasView: NSView {
     @objc private func saveAsPNG() { saveAs(format: .png) }
 
     private func saveAs(format: SaveFormat) {
-        guard let cg = cgImage, let window, let url = currentURL else { return }
+        guard let cg = cgImage,
+              let decoded = decodedURL,
+              currentURL == decoded,   // 确保像素和文件名是同一张（异步加载窗口期 guard）
+              let window else { return }
         let panel = NSSavePanel()
         panel.canCreateDirectories = true
         panel.allowedContentTypes = [format == .jpeg ? UTType.jpeg : UTType.png]
-        let base = url.deletingPathExtension().lastPathComponent
+        let base = decoded.deletingPathExtension().lastPathComponent
         panel.nameFieldStringValue = "\(base)（另存）.\(format.fileExtension)"
         panel.beginSheetModal(for: window) { response in
             guard response == .OK, let target = panel.url else { return }
@@ -1131,6 +1160,7 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
     private var urls: [URL] = []
     private var currentIndex = -1
     private var loadToken = UUID()
+    private var galleryGeneration: UInt64 = 0
     private let loadQueue = DispatchQueue(label: "com.photolens.load", qos: .userInitiated)
     private let prefetchQueue = DispatchQueue(label: "com.photolens.prefetch",
                                               qos: .utility, attributes: .concurrent)
@@ -1624,6 +1654,9 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
     private var pendingWindowFit = false
 
     private func setImages(_ list: [URL], startAt index: Int) {
+        galleryGeneration &+= 1
+        loadToken = UUID()
+        galleryID = UUID()
         trashStack.removeAll()
         strip.resetStore()
         urls = list
@@ -1648,14 +1681,16 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
 
     private func showImage(at index: Int) {
         guard urls.indices.contains(index) else { return }
+        let targetURL = urls[index]
+
         currentIndex = index
         strip.selectedIndex = index
         strip.scrollToVisible(index: index)
 
-        let url = urls[index]
-        UserDefaults.standard.set(url.path, forKey: "lastImage")
-        canvas.currentURL = url
-        nameLabel.stringValue = url.lastPathComponent
+        UserDefaults.standard.set(targetURL.path, forKey: "lastImage")
+        canvas.currentURL = targetURL   // 仅表示"正在加载哪张"
+        canvas.decodedURL = nil         // 像素尚未就绪，decodedURL 先清
+        nameLabel.stringValue = targetURL.lastPathComponent
         indexLabel.stringValue = "\(index + 1) / \(urls.count)"
         canvas.canGoPrevious = index > 0
         canvas.canGoNext = index < urls.count - 1
@@ -1668,27 +1703,33 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
         }
 
         let token = UUID()
+        let generation = galleryGeneration
         loadToken = token
         let scale = backingScale
 
-        if let cached = imageCache.image(for: url, scale: scale) {
-            applyMain(cached, url: url)
+        if let cached = imageCache.image(for: targetURL, scale: scale) {
+            applyMain(cached, url: targetURL)
             prefetchNeighbors(around: index)
             return
         }
 
         loadQueue.async { [weak self] in
             autoreleasepool {
-                let loaded = PhotoCore.loadDisplayImage(url, backingScale: scale)
+                let loaded = PhotoCore.loadDisplayImage(targetURL, backingScale: scale)
                 DispatchQueue.main.async {
-                    guard let self, self.loadToken == token else { return }
+                    guard let self else { return }
+                    // 三重校验：世代未变 + 索引仍指向同一 URL + token 未被后续 showImage 覆盖
+                    guard self.galleryGeneration == generation,
+                          self.urls.indices.contains(index),
+                          self.urls[index] == targetURL,
+                          self.loadToken == token else { return }
                     guard let loaded else {
-                        self.canvas.showMessage("这张图片无法解码：\(url.lastPathComponent)")
+                        self.canvas.showMessage("这张图片无法解码：\(targetURL.lastPathComponent)")
                         self.zoomLabel.stringValue = ""
                         return
                     }
                     self.imageCache.store(loaded)
-                    self.applyMain(loaded, url: url)
+                    self.applyMain(loaded, url: targetURL)
                     self.prefetchNeighbors(around: index)
                 }
             }
@@ -1696,7 +1737,7 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
     }
 
     private func applyMain(_ loaded: LoadedImage, url: URL) {
-        canvas.present(image: loaded.image, cg: loaded.cg)
+        canvas.present(image: loaded.image, cg: loaded.cg, decodedURL: url)
         var lines = loaded.quality.lines
         lines.append("")
         lines.append(contentsOf: PhotoCore.metadataLines(
@@ -1817,7 +1858,7 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
         compareToken = token
         let scale = backingScale
         if let cached = imageCache.image(for: url, scale: scale) {
-            compareCanvas.present(image: cached.image, cg: cached.cg)
+            compareCanvas.present(image: cached.image, cg: cached.cg, decodedURL: url)
             return
         }
         prefetchQueue.async { [weak self] in
@@ -1830,7 +1871,7 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
                         return
                     }
                     self.imageCache.store(loaded)
-                    self.compareCanvas.present(image: loaded.image, cg: loaded.cg)
+                    self.compareCanvas.present(image: loaded.image, cg: loaded.cg, decodedURL: url)
                 }
             }
         }
@@ -1903,7 +1944,7 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
         compareToken = token
         let scale = backingScale
         if let cached = imageCache.image(for: url, scale: scale) {
-            compareCanvas.present(image: cached.image, cg: cached.cg)
+            compareCanvas.present(image: cached.image, cg: cached.cg, decodedURL: url)
             return
         }
         prefetchQueue.async { [weak self] in
@@ -1912,7 +1953,7 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
                 DispatchQueue.main.async {
                     guard let self, self.compareToken == token, let loaded else { return }
                     self.imageCache.store(loaded)
-                    self.compareCanvas.present(image: loaded.image, cg: loaded.cg)
+                    self.compareCanvas.present(image: loaded.image, cg: loaded.cg, decodedURL: url)
                 }
             }
         }
@@ -2058,7 +2099,7 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
         if !filtered.contains(currentIndex) {
             let target = filtered.first ?? currentIndex
             if let delegate = strip.delegate,
-               let c = view.window?.firstResponder, !(c is NSSearchField) {
+               searchField.currentEditor() == nil {
                 delegate.filmstrip(strip, didSelect: target)
             } else {
                 // 搜索字段持有 first responder 时，直接改选中不触发 didSelect，避免抢焦点
@@ -2095,12 +2136,19 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
     }
 
     private func openSearch() {
+        // 搜索行挂在列表栏上：列表隐藏时先恢复，否则 searchOn = stripVisible && !searchBar.isHidden = false，
+        // 布局再次把搜索栏强制隐藏，聚焦就给了一个看不见的控件
+        if !stripVisible {
+            stripVisible = true
+            UserDefaults.standard.set(true, forKey: "showFilmstrip")
+            stripToggle.state = .on
+        }
         searchBar.isHidden = false
         searchToggle.state = .on
         viewDidLayout()
-        // 稍后聚焦，等搜索行布局完成
         DispatchQueue.main.async { [weak self] in
             self?.view.window?.makeFirstResponder(self?.searchField)
+            self?.searchField.selectText(nil)
         }
     }
 
@@ -2218,8 +2266,18 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
 
     // MARK: 删除（废纸篓）
 
-    /// 撤销栈：支持多步撤销；切换图库时清空
-    private var trashStack: [(original: URL, trash: URL, index: Int)] = []
+    /// 图库身份：每次 setImages 切换时换一个，异步回收回调靠它判断结果属于哪一代
+    private var galleryID = UUID()
+
+    struct TrashRecord {
+        let original: URL
+        let trash: URL
+        let index: Int
+        let galleryID: UUID
+    }
+
+    /// 撤销栈：支持多步撤销；失败时记录保留（解决冲突后可重试）
+    private var trashStack: [TrashRecord] = []
 
     /// ⌫ / 菜单入口：删除当前显示的图片（与右键同一套确认框）
     @objc func trashCurrentImage() {
@@ -2246,9 +2304,12 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
 
     /// 走系统回收站接口（可恢复），不用 unlink
     private func trash(url: URL, index: Int) {
+        let sourceGalleryID = galleryID
         NSWorkspace.shared.recycle([url]) { [weak self] recycled, error in
             DispatchQueue.main.async {
                 guard let self else { return }
+                // 图库已切换：旧结果不再写入当前状态
+                guard self.galleryID == sourceGalleryID else { return }
                 if let error {
                     self.present(error, what: "移到废纸篓失败")
                     return
@@ -2257,7 +2318,9 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
                     self.showTransientHint("移到废纸篓失败：系统未返回废纸篓位置")
                     return
                 }
-                self.trashStack.append((url, trashURL, index))
+                let record = TrashRecord(original: url, trash: trashURL,
+                                         index: index, galleryID: sourceGalleryID)
+                self.trashStack.append(record)
                 #if DEBUG
                 DragLog.write("回收完成 原路径=\(url.path) 废纸篓位置=\(trashURL.path)")
                 #endif
@@ -2268,26 +2331,31 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
     }
 
     @objc func undoTrash(_ sender: Any?) {
-        guard let last = trashStack.popLast() else {
+        // 只撤销当前图库的记录（栈可能被旧图库遗留项填满）
+        guard let position = trashStack.lastIndex(where: { $0.galleryID == galleryID }) else {
             showTransientHint("没有可撤销的删除")
             return
         }
-        guard FileManager.default.fileExists(atPath: last.trash.path) else {
+        let record = trashStack[position]
+        guard FileManager.default.fileExists(atPath: record.trash.path) else {
+            // 文件不在废纸篓：记录已不可恢复，此时才移除
+            trashStack.remove(at: position)
             showTransientHint("撤销失败：废纸篓里已找不到该文件")
             return
         }
         do {
-            try FileManager.default.moveItem(at: last.trash, to: last.original)
+            try FileManager.default.moveItem(at: record.trash, to: record.original)
         } catch {
             present(error, what: "撤销失败")
-            return
+            return   // 关键：失败时保留记录，用户解决冲突后可重试
         }
-        strip.invalidateThumbnail(url: last.original)
-        let at = min(last.index, urls.count)
-        urls.insert(last.original, at: at)
+        trashStack.remove(at: position)
+        strip.invalidateThumbnail(url: record.original)
+        let at = min(record.index, urls.count)
+        urls.insert(record.original, at: at)
         reloadLists()
         showImage(at: at)
-        showTransientHint("已撤销：\(last.original.lastPathComponent) 已放回原处")
+        showTransientHint("已撤销：\(record.original.lastPathComponent) 已放回原处")
     }
 
     /// 文件被外部移走/删除后，从列表剔除，避免留下打不开的条目
@@ -2349,11 +2417,13 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
     private func removeFromList(url: URL, hint: String) {
         guard let index = urls.firstIndex(of: url) else { return }
         let before = urls.count
+        galleryGeneration &+= 1
+        loadToken = UUID()
         urls.remove(at: index)
         reloadLists()
         showTransientHint(hint)
         guard !urls.isEmpty else {
-            currentIndex = 0
+            currentIndex = -1
             strip.selectedIndex = -1
             nameLabel.stringValue = ""
             indexLabel.stringValue = "0 / 0"

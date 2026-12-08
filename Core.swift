@@ -17,7 +17,7 @@ enum PhotoCore {
         imageExtensions.contains(url.pathExtension.lowercased())
     }
 
-    /// 递归收集文件夹内的图片，可指定排序规则；跳过符号链接目录避免环
+    /// 递归收集文件夹内的图片，可指定排序规则
     static func collectImages(in folder: URL, sort: PhotoSort = .nameAscending) -> [URL] {
         var result: [URL] = []
         guard let en = FileManager.default.enumerator(
@@ -26,13 +26,22 @@ enum PhotoCore {
             options: [.skipsHiddenFiles, .skipsPackageDescendants]
         ) else { return [] }
         for case let url as URL in en {
-            // 遇到符号链接目录跳过，避免 symlink loop 卡死
-            if let values = try? url.resourceValues(forKeys: [.isSymbolicLinkKey]),
-               values.isSymbolicLink == true {
-                en.skipDescendants()
+            let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            // 符号链接：目录跳过（避免环），文件按图片纳入
+            if values?.isSymbolicLink == true {
+                var isDirectory: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else { continue }
+                if isDirectory.boolValue {
+                    en.skipDescendants()
+                    continue
+                }
+                // 符号链接文件：判断扩展名即可
+                guard isImageURL(url) else { continue }
+                result.append(url)
                 continue
             }
-            guard isImageURL(url) else { continue }
+            // 普通条目：必须是 regular file（排除名为 xxx.png 的目录）
+            guard values?.isRegularFile == true, isImageURL(url) else { continue }
             result.append(url)
         }
         return sort.applied(to: result)
