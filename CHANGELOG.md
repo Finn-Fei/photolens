@@ -6,7 +6,7 @@
 
 | 版本 | Git tag | Gitee Release | 功能提交 | 日期 |
 | --- | --- | --- | --- | --- |
-| 1.8.7 | `PhotoLens-1.8.7` | 待发布 | 本次提交 | 2026-12-19 |
+| 1.8.7 | `PhotoLens-1.8.7` | [已发布](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.7)，附 `PhotoLens-1.8.7-universal.zip`；[GitHub Release](https://github.com/Finn-Fei/photolens/releases/tag/PhotoLens-1.8.7) | `c38e5f0` | 2026-12-19 |
 | 1.8.6 | `PhotoLens-1.8.6` | 待发布 | `b1c6c3d` | 2026-12-08 |
 | 1.8.5 | `PhotoLens-1.8.5` | [已发布](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.5)，附 `PhotoLens-1.8.5-universal.zip` | `6d92f2b` | 2026-12-01 |
 | 1.8.4 | `PhotoLens-1.8.4` | [已发布](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.4)，附 `PhotoLens-1.8.4-universal.zip` | `23b78d5` | 2026-11-23 |
@@ -31,7 +31,7 @@
 
 ## PhotoLens-1.8.7 — 2026-12-19
 
-**状态**：已通过 159 项单测、universal release 构建与针对 N5 / N7 / N8 的 GUI 运行时抽查（含一轮「抽查发现问题 → 修复 → 重建 → GUI 复验」）；本次提交并创建附注 tag `PhotoLens-1.8.7`。双远端 push、Gitee / GitHub Release 附件与 `/Applications` 覆盖安装在提交后另行确认执行。
+**状态**：已发布（2026-12-19）。159 项单测、universal release 构建与针对 N5 / N7 / N8 的 GUI 抽查（含一轮「发现问题 → 修复 → 重建 → GUI 复验」）全部通过；提交 `c38e5f0` 与附注 tag `PhotoLens-1.8.7` 已推送 Gitee / GitHub，两平台 Release 均已上传同一个 universal.zip 并校验下载字节一致，本机 `/Applications` 已覆盖安装 1.8.7 并启动核对。发布落地证据见本节末「发布落地记录」。
 
 **触发**：收口 1.8.6 复审延后的 N4 / N5 / N7 / N8 四项，并把世代与撤销身份模型从 UI 层下沉为 Core 纯类型。
 
@@ -55,8 +55,8 @@
 - `GenerationCounter`、`KeyedGenerations<Key>`、`TrashRecord`、`TrashStack` 从 main.swift 的内联 `UInt64` 字典与控制器内嵌 struct 提取到 Core.swift，世代与撤销栈语义可做确定性单测；`galleryGeneration`、`ThumbnailStore.generations`、`trashStack` 改为持有这些类型，调用点行为不变。
 
 ### 验证（2026-12-19 新鲜取证）
-- `./test.sh` 退出码 0：**PASS 159 / FAIL 0**（GUI 补修前后各跑一次，最终日志 `/tmp/pl_test_187_final.log`）。第 9 组（世代计数器、按 URL 隔离的 KeyedGenerations、TrashStack 多步 LIFO 与 galleryID 跨图库隔离、撤销失败保留记录契约）与第 15 组（N4 静默拒绝差集；N5 双入口在 5 个查询 × 4 种折叠集合下 entries/total 完全等价共 40 条断言；N7 身份跟随 / 被删夹取 / 删空 / 外部图 / 越界 / 撤销恢复六种情形）全绿。
-- `./build.sh --release` 退出码 0：arm64 + x86_64 编译、lipo 合成通用二进制、生成图标、ad-hoc 签名全部成功，编译输出未见 warning。`dist/PhotoLens-1.8.7-universal.zip`（1,393,430 字节，19:32 随补修重建）`unzip -t` 无错误，包内 `CFBundleShortVersionString` 读回为 `1.8.7`，通用二进制含 x86_64 / arm64。
+- `./test.sh` 退出码 0：**PASS 159 / FAIL 0**（GUI 补修前后各跑一次；临时日志与 /tmp 夹具已于发布后清理）。第 9 组（世代计数器、按 URL 隔离的 KeyedGenerations、TrashStack 多步 LIFO 与 galleryID 跨图库隔离、撤销失败保留记录契约）与第 15 组（N4 静默拒绝差集；N5 双入口在 5 个查询 × 4 种折叠集合下 entries/total 完全等价共 40 条断言；N7 身份跟随 / 被删夹取 / 删空 / 外部图 / 越界 / 撤销恢复六种情形）全绿。
+- `./build.sh --release` 退出码 0：arm64 + x86_64 编译、lipo 合成通用二进制、生成图标、ad-hoc 签名全部成功，编译输出未见 warning。`dist/PhotoLens-1.8.7-universal.zip`（1,393,430 字节，19:32 随补修重建）`unzip -t` 无错误；用 `ditto -x -k` 解压后 `codesign -vvv --deep --strict` 校验 valid、无字面 `._*` 残留（Info-ZIP `unzip` 会解出 AppleDouble 文件触发 strict 封印告警，属解压工具差异；本包与 1.8.5 / 1.8.6 同为 `ditto -c -k` 产物）。包内 `CFBundleShortVersionString` 读回为 `1.8.7`，通用二进制含 x86_64 / arm64，sha256 `f16fb62c0da3d8a40146070ab74fe5cddfc3d13de2616722de4eebe737cf09c2`。
 - GUI 运行时抽查（临时夹具 `/tmp/pl_guitest`：8 张 JPG / PNG / HEIC，含中文文件名与子目录；补修前实例 PID 54859 / windowId 1027，补修后实例 PID 61410 / windowId 1375，均直接执行包内二进制锁定构建版本）：
   - **N8 已实测**：启动即完成枚举，左侧 8 张缩略图全部渲染，JPG / PNG / HEIC、中文文件名与子目录混合加载正常（仅 8 张规模；万级文件目录的耗时与取消竞争未做压力实测）。
   - **N5 已实测**：搜索 `cherry` 实时显示「搜索「cherry」— 2 个结果」且胶片栏只剩 2 张；`樱花` 显示「1 个结果」；真实退格删空后底栏恢复默认提示。补修后实测 Esc 关闭搜索时底栏立即恢复默认文案，不再残留计数。
@@ -68,7 +68,14 @@
 - N8 仅验证 8 张夹具的端到端冒烟，万级文件目录的后台枚举耗时、内存与世代取消竞争未做压力实测。
 - N7 列表外拖入对比图（`oldIndex < 0`）的画面保留语义、N4 系统是否接受全部 UTI 写入，仅由单测与静态走查保证，未做对应 GUI / 系统设置实测。
 - 静态走查另发现一处相邻边界（未运行时复现）：对比模式开启时经「打开图片」切换到仅含 1 张图片的新图库，`setImages` 不重置对比栏，右栏可能保留旧图库画面；同一图库内删到剩 1 张时 N7 夹取正常（已 GUI 实测）。
-- 双远端 push、Gitee / GitHub Release 附件与 `/Applications` 覆盖安装属于远端 / 系统级不可逆动作，在用户确认后执行；在此之前 `./check-release.sh` 会因最新 tag 仍是 1.8.6 而非零退出，属发布顺序的预期中间态，tag 创建后应以退出码 0 复验。
+
+### 发布落地记录（2026-12-19，逐项授权后执行）
+
+- Git：`git push origin main PhotoLens-1.8.7` 直连 Gitee 成功（`b1c6c3d..c38e5f0`，新 tag）；GitHub 直连超时，经 `https://gh-proxy.com/` 前缀配合钥匙串 github.com 凭据推送成功，两远端 `main` 与 tag 均在 `c38e5f0`。
+- Gitee Release：id 1479822，[发布页](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.7)，附件 `PhotoLens-1.8.7-universal.zip` 经 attach_files API 上传（HTTP 201，1,393,430 字节）。
+- GitHub Release：id 489048857，[发布页](https://github.com/Finn-Fei/photolens/releases/tag/PhotoLens-1.8.7)，附件同名同大小（HTTP 201；公开 API 可见，非 draft / prerelease）。
+- 制品下载校验：Gitee 发布链接实际下载回的 zip 计算 sha256 与本地一致（`f16fb62c0da3d8a40146070ab74fe5cddfc3d13de2616722de4eebe737cf09c2`），`cmp` 与 dist 原包字节相同；GitHub 发布链接范围请求返回 206 且头四字节为 `PK\x03\x04`。
+- 安装：旧 `/Applications/PhotoLens.app`（1.8.3，2026-11-10）先移至废纸篓 `~/.Trash/PhotoLens-1.8.3-20261219-195459.app`（可恢复），再 `ditto -x -k` 安装 1.8.7；安装后 `codesign --verify --deep --strict` 通过，运行进程路径为 `/Applications/PhotoLens.app/Contents/MacOS/PhotoLens`，AX 窗口标题为「Photo Lens 1.8.7」（windowId 1598，空库态显示「没有打开图片」）。
 
 ## PhotoLens-1.8.6 — 2026-12-08
 
