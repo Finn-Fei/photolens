@@ -6,7 +6,8 @@
 
 | 版本 | Git tag | Gitee Release | 功能提交 | 日期 |
 | --- | --- | --- | --- | --- |
-| 1.8.6 | `PhotoLens-1.8.6` | 待发布 | 本次提交 | 2026-12-08 |
+| 1.8.7 | `PhotoLens-1.8.7` | 待发布 | 本次提交 | 2026-12-19 |
+| 1.8.6 | `PhotoLens-1.8.6` | 待发布 | `b1c6c3d` | 2026-12-08 |
 | 1.8.5 | `PhotoLens-1.8.5` | [已发布](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.5)，附 `PhotoLens-1.8.5-universal.zip` | `6d92f2b` | 2026-12-01 |
 | 1.8.4 | `PhotoLens-1.8.4` | [已发布](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.4)，附 `PhotoLens-1.8.4-universal.zip` | `23b78d5` | 2026-11-23 |
 | 1.8.3 | `PhotoLens-1.8.3` | [已发布](https://gitee.com/Finn-Wangfei/photolens/releases/tag/PhotoLens-1.8.3)，附 `PhotoLens-1.8.3-universal.zip` | `68dc6bf` | 2026-11-10 |
@@ -27,6 +28,47 @@
 > 1.0 有 tag 与发布说明，但当时未在 Gitee 建 Release，是唯一「有 tag 无 Release」的版本。
 
 防漂移：`./check-release.sh` 校验 Info.plist / CHANGELOG 首条 / README / 最新 tag 四者版本一致，不一致则以非零码退出。
+
+## PhotoLens-1.8.7 — 2026-12-19
+
+**状态**：已通过 159 项单测、universal release 构建与针对 N5 / N7 / N8 的 GUI 运行时抽查（含一轮「抽查发现问题 → 修复 → 重建 → GUI 复验」）；本次提交并创建附注 tag `PhotoLens-1.8.7`。双远端 push、Gitee / GitHub Release 附件与 `/Applications` 覆盖安装在提交后另行确认执行。
+
+**触发**：收口 1.8.6 复审延后的 N4 / N5 / N7 / N8 四项，并把世代与撤销身份模型从 UI 层下沉为 Core 纯类型。
+
+### 修复
+- **N4 · 默认看图工具结果自相矛盾（失败标题搭配「未生效：无」）**
+  - 删除按 `setDefaultApplication` 抛错收集 `refused` 的判定路径：系统可能静默拒绝（不 throw，但读回的 handler 仍不是本应用），旧路径在静默拒绝时拿不到任何错误项。
+  - 新增 Core 纯函数 `missingDefaultTypeIDs(allIDs:appliedIDs:)`：以 `LSCopyDefaultRoleHandlerForContentType` 读回的实际 handler 集合为唯一判据做差集，未生效类型按候选顺序完整列出；逐个类型的设置调用统一为 `try?`，单项失败不中断后续类型。
+- **N5 · 搜索一次按键重复过滤**
+  - Core 新增 `groupedEntries(with:matches:collapsed:)` 作为分组构建唯一实现，原 query 入口只计算一次匹配集合后转发；`PhotoLensSearchEntry` 增加 `Equatable` 供等价性断言。
+  - `rebuildStripEntries()` 改为返回本次过滤的 `[Int]?`，条目构建、选中归位、底栏「N 个结果」计数共用同一份 matches，删掉 `applySearchSelection` 与搜索回调里的二次 `filteredIndices`。
+  - GUI 抽查补修：Esc / 取消按钮关闭搜索时 `closeSearch()` 未复位底栏，「搜索「q」— N 个结果」会一直残留；关闭路径现在恢复默认提示文案与颜色（2026-12-19 GUI 复现并复验通过）。
+- **N7 · 列表增删后对比栏被重置为无选中**
+  - 新增 Core 纯函数 `compareIndexAfterMutation(oldIndex:previousURL:updatedURLs:)`：对比列表内图片时按 URL 身份在新列表找回（其他图片增删导致索引位移时对比对象不漂移）；对比图自身被删则夹取到邻图；列表删空返回 -1；列表外拖入的对比图（oldIndex < 0）返回 nil，调用方保持外部画面与下拉无选中状态。
+  - `reloadLists()` 接入该决策；按身份找回同一文件时不重载右栏以免闪烁，只有落到不同图片时才调用 `showCompare` 刷新。
+  - GUI 抽查补修空态收尾：对比模式下把列表删空时，旧实现只清空对比下拉选中，右栏画布与「对比：xxx」标题残留最后一张已删图片（GUI 实测确认）；现在 `reloadLists()` 在 `newCompareIndex == -1`（原对比图在列表内且新列表为空）时调用新增的 `teardownCompareForEmptyLibrary()`，关闭对比开关、隐藏下拉与右栏并清空标题。`oldIndex < 0` 的列表外拖入对比图仍走 `nil` 分支保留画面，既有语义不变。
+- **N8 · 打开含上万文件的大目录时主线程同步枚举卡顿**
+  - 新增 `enumerationQueue`（userInitiated）与 `folderEnumGeneration` 枚举世代，`PhotoCore.collectImages` 移到后台执行，回主线程经世代校验后落地。
+  - 启动会话恢复、`loadFolder`、单图 `loadFiles` 三条入口统一改走 `enumerateImages`；连续打开 A/B、或启动恢复与外部打开事件竞争时，过期枚举结果在落地前作废；`setImages` 落地同时推进枚举世代，作废所有在途枚举。
+
+### 架构改进（行为等价重构 + 竞态语义可测）
+- `GenerationCounter`、`KeyedGenerations<Key>`、`TrashRecord`、`TrashStack` 从 main.swift 的内联 `UInt64` 字典与控制器内嵌 struct 提取到 Core.swift，世代与撤销栈语义可做确定性单测；`galleryGeneration`、`ThumbnailStore.generations`、`trashStack` 改为持有这些类型，调用点行为不变。
+
+### 验证（2026-12-19 新鲜取证）
+- `./test.sh` 退出码 0：**PASS 159 / FAIL 0**（GUI 补修前后各跑一次，最终日志 `/tmp/pl_test_187_final.log`）。第 9 组（世代计数器、按 URL 隔离的 KeyedGenerations、TrashStack 多步 LIFO 与 galleryID 跨图库隔离、撤销失败保留记录契约）与第 15 组（N4 静默拒绝差集；N5 双入口在 5 个查询 × 4 种折叠集合下 entries/total 完全等价共 40 条断言；N7 身份跟随 / 被删夹取 / 删空 / 外部图 / 越界 / 撤销恢复六种情形）全绿。
+- `./build.sh --release` 退出码 0：arm64 + x86_64 编译、lipo 合成通用二进制、生成图标、ad-hoc 签名全部成功，编译输出未见 warning。`dist/PhotoLens-1.8.7-universal.zip`（1,393,430 字节，19:32 随补修重建）`unzip -t` 无错误，包内 `CFBundleShortVersionString` 读回为 `1.8.7`，通用二进制含 x86_64 / arm64。
+- GUI 运行时抽查（临时夹具 `/tmp/pl_guitest`：8 张 JPG / PNG / HEIC，含中文文件名与子目录；补修前实例 PID 54859 / windowId 1027，补修后实例 PID 61410 / windowId 1375，均直接执行包内二进制锁定构建版本）：
+  - **N8 已实测**：启动即完成枚举，左侧 8 张缩略图全部渲染，JPG / PNG / HEIC、中文文件名与子目录混合加载正常（仅 8 张规模；万级文件目录的耗时与取消竞争未做压力实测）。
+  - **N5 已实测**：搜索 `cherry` 实时显示「搜索「cherry」— 2 个结果」且胶片栏只剩 2 张；`樱花` 显示「1 个结果」；真实退格删空后底栏恢复默认提示。补修后实测 Esc 关闭搜索时底栏立即恢复默认文案，不再残留计数。
+  - **N7 已实测**：对比目标选为末尾 `樱花-01.jpg`（下拉 index 6）后删除其前方图片，下拉选中与「对比：樱花-01.jpg」标签按 URL 身份保持（索引随删除位移至 5），截图可见左主图（cherry-01）/ 右对比图（樱花）双栏；连续删除过程中对比目标持续跟随直至 `1 / 1`。删空路径在补修前复现右栏僵尸残留（截图取证），补修后删空自动退出对比模式：对比 checkbox 归 0、对比下拉与「对比：」标签消失、主区单独显示「列表已空」（截图复验）。随后经「文件 → 撤销移到废纸篓」8 次 LIFO 撤销，8 个文件全部还原（磁盘 Glob 逐一核实），计数恢复 `1 / 8`，对比模式可重新开启并正常选择。
+  - **N4 仅入口实测**：Photo Lens 应用菜单中「设为默认看图工具」菜单项存在且可打开；未代点最终执行（会真实改写系统 UTI 处理器），判定逻辑由第 15 组 `missingDefaultTypeIDs` 单测覆盖。
+
+### 已知限制 / 未覆盖边界
+- **搜索的键盘闭环不完整（1.8.6 既有行为，经与 `HEAD` 逐行比对确认非 1.8.7 回归，本次不改）**：搜索输入中按回车只把焦点移回画布，不提交当前高亮的匹配项；随后 ← / → 经 `handleGlobalKey` 在**未过滤的完整 `urls`** 上移动，而胶片栏仍只显示 matches，主画面与胶片栏会暂时脱节（清空或关闭搜索后恢复一致）。鼠标点选匹配缩略图的主路径正常。建议后续版本实现「回车提交高亮匹配 + 方向键在 matches 内导航」并补纯函数测试。
+- N8 仅验证 8 张夹具的端到端冒烟，万级文件目录的后台枚举耗时、内存与世代取消竞争未做压力实测。
+- N7 列表外拖入对比图（`oldIndex < 0`）的画面保留语义、N4 系统是否接受全部 UTI 写入，仅由单测与静态走查保证，未做对应 GUI / 系统设置实测。
+- 静态走查另发现一处相邻边界（未运行时复现）：对比模式开启时经「打开图片」切换到仅含 1 张图片的新图库，`setImages` 不重置对比栏，右栏可能保留旧图库画面；同一图库内删到剩 1 张时 N7 夹取正常（已 GUI 实测）。
+- 双远端 push、Gitee / GitHub Release 附件与 `/Applications` 覆盖安装属于远端 / 系统级不可逆动作，在用户确认后执行；在此之前 `./check-release.sh` 会因最新 tag 仍是 1.8.6 而非零退出，属发布顺序的预期中间态，tag 创建后应以退出码 0 复验。
 
 ## PhotoLens-1.8.6 — 2026-12-08
 

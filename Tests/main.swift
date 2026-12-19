@@ -478,5 +478,153 @@ let (seEmpty, totalEmpty) = PhotoCore.groupedEntries(with: [], query: "x", colla
 check("空 urls entries 为空", seEmpty.isEmpty)
 check("空 urls total=0", totalEmpty == 0)
 
+// MARK: 9. 异步世代身份与撤销栈（1.8.5/1.8.6 竞态回归）
+
+// 9.1 单世代计数器：图库切换 / 列表删除换代后，旧加载回调的 token 必须失效（S1）
+var gen = GenerationCounter()
+check("世代初始为 0", gen.current == 0)
+let token0 = gen.current
+check("当前世代 token 有效", gen.isCurrent(token0))
+gen.bump()
+check("bump 后旧 token 失效（S1 旧图库回调不得写回）", !gen.isCurrent(token0))
+let token1 = gen.current
+check("bump 后新 token 有效", gen.isCurrent(token1))
+// 加载生命周期：showImage 捕获世代 → removeFromList 内 bump → 图片解码回调到达被拒
+var loadGen = GenerationCounter()
+let startedGeneration = loadGen.current
+loadGen.bump()
+check("删除/切换后到达的旧加载回调被世代守卫拒绝", !loadGen.isCurrent(startedGeneration))
+check("新列表上的加载回调通过守卫", loadGen.isCurrent(loadGen.current))
+
+// 9.2 按 key 隔离的世代表：缩略图 invalidate/reset 前发出的后台任务完成时自我作废（N1）
+var keyed = KeyedGenerations<URL>()
+let thumbURLA = URL(fileURLWithPath: "/tmp/a.jpg")
+let thumbURLB = URL(fileURLWithPath: "/tmp/b.jpg")
+check("未见过的 URL 世代为 0", keyed.generation(thumbURLA) == 0)
+let thumbTokenA = keyed.generation(thumbURLA)
+keyed.bump(thumbURLA)
+check("invalidate 后 URL-A 旧缩略图任务被拒（N1）",
+      !keyed.isCurrent(thumbURLA, generation: thumbTokenA))
+check("URL-A 新世代任务通过",
+      keyed.isCurrent(thumbURLA, generation: keyed.generation(thumbURLA)))
+let thumbTokenB = keyed.generation(thumbURLB)
+check("invalidate URL-A 不影响 URL-B 的世代",
+      keyed.isCurrent(thumbURLB, generation: thumbTokenB))
+keyed.bumpAll()
+check("reset 后 URL-B 旧任务被拒", !keyed.isCurrent(thumbURLB, generation: thumbTokenB))
+check("reset 后 URL-A 旧任务仍被拒", !keyed.isCurrent(thumbURLA, generation: thumbTokenA))
+
+// 9.3 撤销栈：多步 LIFO、图库身份隔离、撤销失败保留记录（1.8.5 多步撤销 / 1.8.6 S3）
+let gallery1 = UUID(uuidString: "11111111-1111-1111-1111-111111111111")!
+let gallery2 = UUID(uuidString: "22222222-2222-2222-2222-222222222222")!
+func makeTrashRecord(_ name: String, index: Int, gallery: UUID) -> TrashRecord {
+    TrashRecord(original: URL(fileURLWithPath: "/tmp/\(name)"),
+                trash: URL(fileURLWithPath: "/Users/tester/.Trash/\(name)"),
+                index: index, galleryID: gallery)
+}
+var stack = TrashStack()
+check("空栈没有可撤销记录", stack.latestPosition(in: gallery1) == nil)
+let rec1 = makeTrashRecord("a.jpg", index: 0, gallery: gallery1)
+let rec2 = makeTrashRecord("b.jpg", index: 1, gallery: gallery1)
+stack.append(rec1)
+stack.append(rec2)
+let topPosition = stack.latestPosition(in: gallery1)
+check("同图库两条记录：最新位置指向栈顶", topPosition == 1, "得到 \(String(describing: topPosition))")
+check("栈顶记录是 b.jpg",
+      topPosition.map { stack.record(at: $0).original.lastPathComponent } == "b.jpg")
+if let p = stack.latestPosition(in: gallery1) { stack.remove(at: p) }
+let nextPosition = stack.latestPosition(in: gallery1)
+check("撤销栈顶后露出上一条（多步 LIFO，1.8.5）",
+      nextPosition == 0, "得到 \(String(describing: nextPosition))")
+check("新图库看不到旧图库的撤销记录（S3 跨图库隔离）",
+      stack.latestPosition(in: gallery2) == nil)
+check("按旧图库身份仍能定位遗留记录", stack.latestPosition(in: gallery1) == 0)
+// 契约：撤销移动失败时控制器走 catch 并 return，不调用 remove(at:)，记录必须保留可重试
+let retryPosition = stack.latestPosition(in: gallery1)
+check("撤销失败不移除记录，可原地重试（S3）",
+      retryPosition == 0, "得到 \(String(describing: retryPosition))")
+if let p = stack.latestPosition(in: gallery1) { stack.remove(at: p) }
+check("成功撤销并移除后该图库栈为空", stack.latestPosition(in: gallery1) == nil)
+stack.append(rec1)
+stack.append(rec2)
+stack.removeAll()
+check("切换图库时 removeAll 清空撤销栈", stack.latestPosition(in: gallery1) == nil)
+
+// MARK: 15. 1.8.7 审查缺陷回归（N4 默认工具判定 / N5 单次过滤等价 / N7 对比归位）
+
+// 15.1 N4：未生效明细必须以系统读回集合为准，覆盖「静默拒绝」（API 不 throw 但读回不是本应用）
+let allTypeIDs = ["public.jpeg", "public.png", "public.heic", "public.avif"]
+check("N4 全部生效时差集为空",
+      missingDefaultTypeIDs(allIDs: allTypeIDs, appliedIDs: Set(allTypeIDs)).isEmpty)
+let silentRefusal = missingDefaultTypeIDs(
+    allIDs: allTypeIDs, appliedIDs: ["public.jpeg", "public.png", "public.heic"])
+check("N4 静默拒绝（无 throw 但 avif 未生效）必须列出 avif",
+      silentRefusal == ["public.avif"], "得到 \(silentRefusal)")
+let partialMissing = missingDefaultTypeIDs(allIDs: allTypeIDs, appliedIDs: ["public.png"])
+check("N4 多项缺失保持候选类型原始顺序",
+      partialMissing == ["public.jpeg", "public.heic", "public.avif"], "得到 \(partialMissing)")
+check("N4 applied 为空时全部判为未生效",
+      missingDefaultTypeIDs(allIDs: allTypeIDs, appliedIDs: []).count == allTypeIDs.count)
+
+// 15.2 N5：分组的 matches 入口（一次过滤）与 query 入口（内部过滤）在相同输入下完全等价。
+// 空 query 不参与：旧入口带 assert(!q.isEmpty)，且生产代码空 query 走常规分组分支。
+let n5Queries = ["樱", "cherry", ".png", "xyzxyz", "  樱  "]
+let n5CollapsedSets: [Set<String>] = [[], ["/a"], ["/b"], ["/a", "/b", "/c"]]
+var n5Cases = 0
+for q in n5Queries {
+    let idxs = PhotoCore.filteredIndices(searchSet, query: q)
+    for collapsed in n5CollapsedSets {
+        let viaQuery = PhotoCore.groupedEntries(with: searchSet, query: q, collapsed: collapsed)
+        let viaMatches = PhotoCore.groupedEntries(with: searchSet, matches: Set(idxs), collapsed: collapsed)
+        let label = "[\(q)/\(collapsed.sorted().joined(separator: ","))]"
+        check("N5 等价 \(label) entries 一致", viaQuery.entries == viaMatches.entries)
+        check("N5 等价 \(label) total 一致", viaQuery.total == viaMatches.total,
+              "query=\(viaQuery.total) matches=\(viaMatches.total)")
+        n5Cases += 1
+    }
+}
+check("N5 等价用例全部执行（防止循环被意外跳过）",
+      n5Cases == n5Queries.count * n5CollapsedSets.count, "得到 \(n5Cases)")
+let emptyMatchesEntries = PhotoCore.groupedEntries(with: [], matches: [], collapsed: [])
+check("N5 空 urls 的 matches 入口 entries 为空且 total=0",
+      emptyMatchesEntries.entries.isEmpty && emptyMatchesEntries.total == 0)
+
+// 15.3 N7：列表增删后对比栏按 URL 身份归位，而不是无脑重置为 -1
+let n7URLs = [
+    URL(fileURLWithPath: "/Users/tester/gallery/0.jpg"),
+    URL(fileURLWithPath: "/Users/tester/gallery/1.jpg"),
+    URL(fileURLWithPath: "/Users/tester/gallery/2.jpg"),
+    URL(fileURLWithPath: "/Users/tester/gallery/3.jpg"),
+]
+// 删除 0.jpg 后，原对比的 2.jpg 位移到新索引 1，必须按身份跟随
+let afterDelete0 = Array(n7URLs[1...])
+let followResult = compareIndexAfterMutation(oldIndex: 2, previousURL: n7URLs[2], updatedURLs: afterDelete0)
+check("N7 其他图片删除造成索引位移：按 URL 找回新位置 1",
+      followResult == 1, "得到 \(String(describing: followResult))")
+// 对比图 1.jpg 自己被删：新列表 [0,2,3]，夹取到索引 1（邻图 2.jpg）
+let compareDeletedResult = compareIndexAfterMutation(
+    oldIndex: 1, previousURL: n7URLs[1],
+    updatedURLs: [n7URLs[0], n7URLs[2], n7URLs[3]])
+check("N7 对比图被删：夹取到邻图索引 1",
+      compareDeletedResult == 1, "得到 \(String(describing: compareDeletedResult))")
+// 列表删空
+let allGoneResult = compareIndexAfterMutation(oldIndex: 0, previousURL: n7URLs[0], updatedURLs: [])
+check("N7 列表删空返回 -1", allGoneResult == -1, "得到 \(String(describing: allGoneResult))")
+// 列表外拖入的对比图：oldIndex=-1，返回 nil 表示调用方保持外部画面
+let externalResult = compareIndexAfterMutation(
+    oldIndex: -1,
+    previousURL: URL(fileURLWithPath: "/Users/tester/Downloads/external.jpg"),
+    updatedURLs: n7URLs)
+check("N7 列表外对比图返回 nil 保持现状",
+      externalResult == nil, "得到 \(String(describing: externalResult))")
+// 身份 URL 缺失时退化为索引夹取
+let noURLResult = compareIndexAfterMutation(oldIndex: 9, previousURL: nil, updatedURLs: n7URLs)
+check("N7 无 URL 身份时越界索引夹取到末位 3",
+      noURLResult == 3, "得到 \(String(describing: noURLResult))")
+// 撤销插入：URL 仍在，按身份定位回 1
+let restoredResult = compareIndexAfterMutation(oldIndex: 0, previousURL: n7URLs[1], updatedURLs: n7URLs)
+check("N7 撤销恢复插入后按身份定位到 1",
+      restoredResult == 1, "得到 \(String(describing: restoredResult))")
+
 print(failures == 0 ? "\n全部通过" : "\n失败 \(failures) 项")
 exit(failures == 0 ? 0 : 1)

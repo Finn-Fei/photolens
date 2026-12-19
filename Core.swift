@@ -195,7 +195,15 @@ enum PhotoCore {
                                collapsed: Set<String>) -> (entries: [PhotoLensSearchEntry], total: Int) {
         let q = query.trimmingCharacters(in: .whitespaces)
         assert(!q.isEmpty, "空 query 应走常规重建，避免两个分支逻辑漂移")
-        let allMatches = Set(filteredIndices(urls, query: q))
+        let matches = filteredIndices(urls, query: q)
+        return groupedEntries(with: urls, matches: Set(matches), collapsed: collapsed)
+    }
+
+    /// 分组构建的唯一实现：调用方在一次按键流程里只计算一次 `filteredIndices`，
+    /// 把匹配集合传入，条目构建 / 选中 / 计数共用同一份结果（N5 消除重复过滤）。
+    static func groupedEntries(with urls: [URL],
+                               matches allMatches: Set<Int>,
+                               collapsed: Set<String>) -> (entries: [PhotoLensSearchEntry], total: Int) {
         guard !urls.isEmpty else { return ([], 0) }
 
         let groups = groupImages(urls)
@@ -608,7 +616,114 @@ struct ViewTransform {
 // MARK: - 搜索条目（与 FilmstripEntry 同构但定义在 Core 方便纯函数测试）
 
 /// 搜索 / 分组后仍保留「原 urls 的位置」这个语义，避免改完 urls 把索引体系打乱。
-enum PhotoLensSearchEntry {
+enum PhotoLensSearchEntry: Equatable {
     case header(path: String, title: String, count: Int, collapsed: Bool)
     case photo(Int)
+}
+
+// MARK: - 异步世代身份（纯 Foundation，无 AppKit 依赖，可单测）
+
+/// 单调递增的世代计数器。图库切换、列表删除等「代际变化」时 bump，
+/// 异步回调完成后用 isCurrent(_:) 判断回调是否仍属于当前一代。
+/// 用 &+ 回绕：单次应用会话不可能达到 2^64，回绕只保证极端情况下不崩。
+struct GenerationCounter {
+    private(set) var current: UInt64 = 0
+
+    @discardableResult
+    mutating func bump() -> UInt64 {
+        current &+= 1
+        return current
+    }
+
+    func isCurrent(_ generation: UInt64) -> Bool {
+        generation == current
+    }
+}
+
+/// 以 Hashable key（通常是文件 URL）隔离的世代表。
+/// 缩略图缓存用它让 invalidate/reset 之前发出的后台任务在完成时自我作废。
+/// 线程同步（NSLock）由调用方持有；本类型只承载纯数据语义，便于确定性单测。
+struct KeyedGenerations<Key: Hashable> {
+    private var table: [Key: UInt64] = [:]
+
+    /// 取当前世代作为异步任务的回调 token；首次访问时登记 key，
+    /// 保证随后的 bumpAll()（reset）能作废所有已发出的 token。
+    mutating func generation(_ key: Key) -> UInt64 {
+        if let g = table[key] { return g }
+        table[key] = 0
+        return 0
+    }
+
+    @discardableResult
+    mutating func bump(_ key: Key) -> UInt64 {
+        let next = table[key, default: 0] &+ 1
+        table[key] = next
+        return next
+    }
+
+    func isCurrent(_ key: Key, generation: UInt64) -> Bool {
+        table[key, default: 0] == generation
+    }
+
+    /// 全量清空场景（reset / 切换图库）：让所有已存在 key 的旧任务失效
+    mutating func bumpAll() {
+        for key in table.keys {
+            table[key] = table[key, default: 0] &+ 1
+        }
+    }
+}
+
+/// 一条已移入废纸篓、可撤销还原的删除记录。
+/// galleryID 标记它产生于哪个图库会话，切换图库后不允许跨会话撤销（1.8.6 S3）。
+struct TrashRecord: Equatable {
+    let original: URL
+    let trash: URL
+    let index: Int
+    let galleryID: UUID
+}
+
+/// 删除撤销栈：同一图库内支持多步 LIFO。
+/// 撤销移动失败时调用方不得移除记录，记录保留即可在冲突解除后原地重试。
+struct TrashStack {
+    private(set) var records: [TrashRecord] = []
+
+    mutating func append(_ record: TrashRecord) { records.append(record) }
+    mutating func removeAll() { records.removeAll() }
+    mutating func remove(at position: Int) { records.remove(at: position) }
+    func record(at position: Int) -> TrashRecord { records[position] }
+
+    /// 指定图库会话内最新一条记录的位置；其他图库遗留的记录对该会话不可见
+    func latestPosition(in galleryID: UUID) -> Int? {
+        records.lastIndex { $0.galleryID == galleryID }
+    }
+}
+
+// MARK: - 1.8.7 审查缺陷回归（N4 / N7）
+
+/// N4：默认看图工具设置结果的唯一判定口径——以系统读回的实际 handler 集合为准，
+/// 按候选类型的原始顺序返回「未生效」的类型 id。
+/// 不能用 setDefaultApplication 抛出的错误列表判定：系统可能静默拒绝
+/// （不 throw，但读回的 handler 仍不是本应用），此时错误列表为空却确有未生效项，
+/// 弹窗会出现失败标题搭配「未生效：无」的自相矛盾。
+func missingDefaultTypeIDs(allIDs: [String], appliedIDs: Set<String>) -> [String] {
+    allIDs.filter { !appliedIDs.contains($0) }
+}
+
+/// N7：列表增删后对比栏选中项的归位决策。
+/// - 对比的是列表内图片（oldIndex >= 0）：优先按 previousURL 在新列表中找回同一文件，
+///   其他图片增删导致索引位移时，对比对象保持不漂移；
+/// - 原对比图已不在列表（通常它自己刚被删）：把 oldIndex 夹取到合法范围，落到邻近图片；
+/// - 列表被删空：返回 -1；
+/// - 对比的是从访达拖入的列表外图片（oldIndex < 0）：返回 nil，
+///   调用方保持外部对比画面与下拉的无选中状态，不被列表增删清掉。
+func compareIndexAfterMutation(oldIndex: Int, previousURL: URL?, updatedURLs: [URL]) -> Int? {
+    guard oldIndex >= 0 else { return nil }
+    if let previousURL {
+        let target = previousURL.standardizedFileURL
+        if let found = updatedURLs.firstIndex(where: { $0.standardizedFileURL == target }) {
+            return found
+        }
+    }
+    guard !updatedURLs.isEmpty else { return -1 }
+    return min(max(oldIndex, 0), updatedURLs.count - 1)
 }

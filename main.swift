@@ -41,8 +41,9 @@ final class ThumbnailStore {
     /// 否则后到的请求会拿不到回调，缩略图生成完了也没人重绘
     private var pending: [URL: [() -> Void]] = [:]
     private var failed = Set<URL>()
-    /// 每个 URL 的世代：invalidate 时递增，后台任务完成后校验，防止旧任务写回 invalidate 后的缓存
-    private var generations: [URL: UInt64] = [:]
+    /// 每个 URL 的世代：invalidate 时递增，后台任务完成后校验，防止旧任务写回 invalidate 后的缓存。
+    /// 纯数据语义在 Core.KeyedGenerations，竞态时序由 Tests 第 9.2 组锁定。
+    private var generations = KeyedGenerations<URL>()
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "com.photolens.thumbnails",
                                       qos: .utility,
@@ -57,7 +58,7 @@ final class ThumbnailStore {
     /// 文件恢复/覆写后调用，让缓存和 failed 标记失效，下次重新生成
     func invalidate(url: URL) {
         lock.lock()
-        generations[url, default: 0] &+= 1
+        generations.bump(url)
         failed.remove(url)
         let waiters = pending.removeValue(forKey: url) ?? []
         lock.unlock()
@@ -69,7 +70,7 @@ final class ThumbnailStore {
     /// 切换图库时清空所有状态
     func reset() {
         lock.lock()
-        for key in generations.keys { generations[key, default: 0] &+= 1 }
+        generations.bumpAll()
         failed.removeAll()
         let waiters = pending.values.flatMap { $0 }
         pending.removeAll()
@@ -95,15 +96,15 @@ final class ThumbnailStore {
             return nil
         }
         pending[url] = [onReady]
-        let generation = generations[url, default: 0]
+        let generation = generations.generation(url)
         lock.unlock()
 
         queue.async { [weak self] in
             guard let self else { return }
             let thumb = PhotoCore.thumbnailImage(for: url, maxPixel: 220)
             self.lock.lock()
-            // invalidate 已递增过世代：旧结果丢弃，waiters 交给 invalidate 已通知过
-            guard self.generations[url, default: 0] == generation else {
+            // invalidate/reset 已递增过世代：旧结果丢弃，waiters 交给 invalidate 已通知过
+            guard self.generations.isCurrent(url, generation: generation) else {
                 let staleWaiters = self.pending.removeValue(forKey: url) ?? []
                 self.lock.unlock()
                 DispatchQueue.main.async { staleWaiters.forEach { $0() } }
@@ -1160,8 +1161,15 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
     private var urls: [URL] = []
     private var currentIndex = -1
     private var loadToken = UUID()
-    private var galleryGeneration: UInt64 = 0
+    /// 图库/列表世代：setImages 与 removeFromList 时递增，异步图片回调据此识别过期回填。
+    /// 纯数据语义在 Core.GenerationCounter，竞态时序由 Tests 第 9.1 组锁定。
+    private var galleryGeneration = GenerationCounter()
     private let loadQueue = DispatchQueue(label: "com.photolens.load", qos: .userInitiated)
+    /// 文件夹枚举（collectImages 可能遍历上万文件）移到后台，避免打开大目录时卡死主线程
+    private let enumerationQueue = DispatchQueue(label: "com.photolens.enumerate", qos: .userInitiated)
+    /// 枚举世代：每次发起文件夹枚举、以及任何 setImages 落地时递增；
+    /// 连续打开 A/B 或启动恢复与外部打开竞争时，只接受最新一代的枚举结果。
+    private var folderEnumGeneration = GenerationCounter()
     private let prefetchQueue = DispatchQueue(label: "com.photolens.prefetch",
                                               qos: .utility, attributes: .concurrent)
     private let imageCache = ImageCache()
@@ -1216,23 +1224,24 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
         super.viewDidAppear()
         backingScale = view.window?.backingScaleFactor ?? backingScale
         view.window?.makeFirstResponder(canvas)
-        // 启动恢复：上次的文件夹 + 上次看到的那张图
+        // 启动恢复：上次的文件夹 + 上次看到的那张图。枚举在后台进行，不阻塞首帧与外部打开事件
         if urls.isEmpty,
            let last = UserDefaults.standard.string(forKey: "lastFolder"),
            FileManager.default.fileExists(atPath: last) {
-            let list = PhotoCore.collectImages(in: URL(fileURLWithPath: last), sort: currentSort)
-            guard !list.isEmpty else { return }
-            var start = 0
-            if let lastImage = UserDefaults.standard.string(forKey: "lastImage") {
-                // /tmp 这类软链路径在收集时会被解析成 /private/tmp，比较前两边都先解析符号链接
-                let target = URL(fileURLWithPath: lastImage).resolvingSymlinksInPath().path
-                if let index = list.firstIndex(where: {
-                    $0.resolvingSymlinksInPath().path == target
-                }) {
-                    start = index
+            enumerateImages(in: URL(fileURLWithPath: last)) { [weak self] list in
+                guard let self, !list.isEmpty else { return }
+                var start = 0
+                if let lastImage = UserDefaults.standard.string(forKey: "lastImage") {
+                    // /tmp 这类软链路径在收集时会被解析成 /private/tmp，比较前两边都先解析符号链接
+                    let target = URL(fileURLWithPath: lastImage).resolvingSymlinksInPath().path
+                    if let index = list.firstIndex(where: {
+                        $0.resolvingSymlinksInPath().path == target
+                    }) {
+                        start = index
+                    }
                 }
+                self.setImages(list, startAt: start)
             }
-            setImages(list, startAt: start)
         }
     }
 
@@ -1603,26 +1612,49 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
         }
     }
 
-    func loadFolder(_ folder: URL) {
-        let list = PhotoCore.collectImages(in: folder, sort: currentSort)
-        guard !list.isEmpty else {
-            // 空文件夹只是提示，不打断当前正在看的图
-            showTransientHint("这个文件夹里没有可显示的图片")
-            return
+    /// 在后台枚举文件夹中的可显示图片，回主线程回调。每次发起都推进枚举世代，
+    /// 过期回调（用户已打开别的文件夹/文件）在落地前作废。
+    private func enumerateImages(in folder: URL, completion: @escaping ([URL]) -> Void) {
+        folderEnumGeneration.bump()
+        let generation = folderEnumGeneration.current
+        let sort = currentSort
+        enumerationQueue.async { [weak self] in
+            let list = PhotoCore.collectImages(in: folder, sort: sort)
+            DispatchQueue.main.async {
+                guard let self, self.folderEnumGeneration.isCurrent(generation) else { return }
+                completion(list)
+            }
         }
-        UserDefaults.standard.set(folder.path, forKey: "lastFolder")
-        setImages(list, startAt: 0)
+    }
+
+    func loadFolder(_ folder: URL) {
+        enumerateImages(in: folder) { [weak self] list in
+            guard let self else { return }
+            guard !list.isEmpty else {
+                // 空文件夹只是提示，不打断当前正在看的图
+                self.showTransientHint("这个文件夹里没有可显示的图片")
+                return
+            }
+            UserDefaults.standard.set(folder.path, forKey: "lastFolder")
+            self.setImages(list, startAt: 0)
+        }
     }
 
     func loadFiles(_ files: [URL]) {
         if files.count == 1, let first = files.first, PhotoCore.isImageURL(first) {
             let folder = first.deletingLastPathComponent()
-            let list = PhotoCore.collectImages(in: folder, sort: currentSort)
-            if let index = list.firstIndex(of: first) {
-                UserDefaults.standard.set(folder.path, forKey: "lastFolder")
-                setImages(list, startAt: index)
-                return
+            enumerateImages(in: folder) { [weak self] list in
+                guard let self else { return }
+                if let index = list.firstIndex(of: first) {
+                    UserDefaults.standard.set(folder.path, forKey: "lastFolder")
+                    self.setImages(list, startAt: index)
+                    return
+                }
+                let fallback = PhotoCore.sortedImageFiles(files, sort: self.currentSort)
+                guard !fallback.isEmpty else { return }
+                self.setImages(fallback, startAt: 0)
             }
+            return
         }
         let list = PhotoCore.sortedImageFiles(files, sort: currentSort)
         guard !list.isEmpty else { return }
@@ -1654,7 +1686,9 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
     private var pendingWindowFit = false
 
     private func setImages(_ list: [URL], startAt index: Int) {
-        galleryGeneration &+= 1
+        galleryGeneration.bump()
+        // 任何新图库落地都作废在途的文件夹枚举（多文件打开、排序重排等入口不经过 enumerateImages）
+        folderEnumGeneration.bump()
         loadToken = UUID()
         galleryID = UUID()
         trashStack.removeAll()
@@ -1703,7 +1737,7 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
         }
 
         let token = UUID()
-        let generation = galleryGeneration
+        let generation = galleryGeneration.current
         loadToken = token
         let scale = backingScale
 
@@ -1719,7 +1753,7 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
                 DispatchQueue.main.async {
                     guard let self else { return }
                     // 三重校验：世代未变 + 索引仍指向同一 URL + token 未被后续 showImage 覆盖
-                    guard self.galleryGeneration == generation,
+                    guard self.galleryGeneration.isCurrent(generation),
                           self.urls.indices.contains(index),
                           self.urls[index] == targetURL,
                           self.loadToken == token else { return }
@@ -2030,15 +2064,16 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
     /// 按当前分组开关 + 搜索词重建列表行模型，并重设列表文档高度
     /// 有搜索词时走 Core.filteredIndices / groupedEntries，entries 里的索引仍是原 urls 的位置，
     /// 所以选图/删除/撤销都不需要动。
-    private func rebuildStripEntries() {
+    @discardableResult
+    private func rebuildStripEntries() -> [Int]? {
         let q = searchQuery.trimmingCharacters(in: .whitespaces)
+        // N5：一次按键路径只过滤一次，条目构建、选中、计数共用这份 matches
+        let matches: [Int]? = q.isEmpty ? nil : PhotoCore.filteredIndices(urls, query: q)
         var newEntries: [FilmstripEntry]? = nil
-        var totalFiltered = -1
 
-        if !q.isEmpty {
+        if let matches {
             if groupByFolder {
-                let (se, total) = PhotoCore.groupedEntries(with: urls, query: q, collapsed: collapsedGroups)
-                totalFiltered = total
+                let (se, _) = PhotoCore.groupedEntries(with: urls, matches: Set(matches), collapsed: collapsedGroups)
                 newEntries = se.map { e in
                     switch e {
                     case .header(let path, let title, let count, let collapsed):
@@ -2047,9 +2082,7 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
                     }
                 }
             } else {
-                let idxs = PhotoCore.filteredIndices(urls, query: q)
-                totalFiltered = idxs.count
-                newEntries = idxs.map { .photo($0) }
+                newEntries = matches.map { .photo($0) }
             }
         }
 
@@ -2074,14 +2107,14 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
                              height: strip.requiredHeight())
 
         // 选中位置可能被过滤掉了：跳到过滤集里的第一个；空匹配则保留主图 + 底栏提示
-        applySearchSelection(totalFiltered: totalFiltered)
+        applySearchSelection(matches: matches)
+        return matches
     }
 
     /// 搜索后选中正确的图：当前图在过滤集里就保留，否则跳到过滤集第一个，空匹配则保留主图 + 底栏提示
-    private func applySearchSelection(totalFiltered: Int) {
+    private func applySearchSelection(matches: [Int]?) {
         guard !urls.isEmpty else { return }
-        let q = searchQuery.trimmingCharacters(in: .whitespaces)
-        guard !q.isEmpty else {
+        guard let filtered = matches else {
             // 空搜索：恢复选中（如果原来就有）
             if currentIndex >= 0, urls.indices.contains(currentIndex) {
                 strip.selectedIndex = currentIndex
@@ -2089,7 +2122,7 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
             }
             return
         }
-        let filtered = PhotoCore.filteredIndices(urls, query: q)
+        let q = searchQuery.trimmingCharacters(in: .whitespaces)
         guard !filtered.isEmpty else {
             strip.selectedIndex = -1
             strip.needsDisplay = true
@@ -2157,6 +2190,9 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
         searchToggle.state = .off
         searchField.stringValue = ""
         searchQuery = ""
+        // Esc/取消收起搜索时同步复位底栏，否则「搜索「q」— N 个结果」会一直残留（GUI 实测）
+        hintLabel.stringValue = Self.defaultHint
+        hintLabel.textColor = NSColor(calibratedWhite: 0.38, alpha: 1)
         viewDidLayout()
         rebuildStripEntries()
         view.window?.makeFirstResponder(canvas)
@@ -2175,11 +2211,12 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
         let new = searchField.stringValue
         if new == searchQuery { return }
         searchQuery = new
-        rebuildStripEntries()
+        // N5：计数直接用本次重建返回的过滤结果，不再重复过滤
+        let matches = rebuildStripEntries()
         // 底栏提示「找到 N 个」（空搜索就清掉）
         let trimmed = new.trimmingCharacters(in: .whitespaces)
         if !trimmed.isEmpty {
-            let total = PhotoCore.filteredIndices(urls, query: trimmed).count
+            let total = matches?.count ?? 0
             hintLabel.stringValue = "搜索「\(trimmed)」— \(total) 个结果"
             hintLabel.textColor = NSColor(calibratedWhite: 0.55, alpha: 1)
         } else {
@@ -2269,15 +2306,9 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
     /// 图库身份：每次 setImages 切换时换一个，异步回收回调靠它判断结果属于哪一代
     private var galleryID = UUID()
 
-    struct TrashRecord {
-        let original: URL
-        let trash: URL
-        let index: Int
-        let galleryID: UUID
-    }
-
-    /// 撤销栈：支持多步撤销；失败时记录保留（解决冲突后可重试）
-    private var trashStack: [TrashRecord] = []
+    /// 撤销栈：同一图库内多步 LIFO；失败时记录保留（解决冲突后可重试）。
+    /// 记录类型与栈语义在 Core.TrashStack，竞态时序由 Tests 第 9.3 组锁定。
+    private var trashStack = TrashStack()
 
     /// ⌫ / 菜单入口：删除当前显示的图片（与右键同一套确认框）
     @objc func trashCurrentImage() {
@@ -2332,11 +2363,11 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
 
     @objc func undoTrash(_ sender: Any?) {
         // 只撤销当前图库的记录（栈可能被旧图库遗留项填满）
-        guard let position = trashStack.lastIndex(where: { $0.galleryID == galleryID }) else {
+        guard let position = trashStack.latestPosition(in: galleryID) else {
             showTransientHint("没有可撤销的删除")
             return
         }
-        let record = trashStack[position]
+        let record = trashStack.record(at: position)
         guard FileManager.default.fileExists(atPath: record.trash.path) else {
             // 文件不在废纸篓：记录已不可恢复，此时才移除
             trashStack.remove(at: position)
@@ -2407,17 +2438,55 @@ final class ViewerController: NSViewController, FilmstripDelegate, NSSearchField
 
     /// 列表结构变化后同步胶片栏、分组、对比下拉与窗口状态
     private func reloadLists() {
+        // N7：先记下对比栏当前身份，重建后按 URL 归位，避免删一张图就把右栏重置
+        let oldCompareIndex = compareIndex
+        let previousCompareURL = compareCanvas.currentURL
         strip.urls = urls
         rebuildStripEntries()
         comparePicker.removeAllItems()
         comparePicker.addItems(withTitles: urls.map { $0.lastPathComponent })
+
+        guard let newCompareIndex = compareIndexAfterMutation(
+            oldIndex: oldCompareIndex,
+            previousURL: previousCompareURL,
+            updatedURLs: urls
+        ) else {
+            // oldIndex < 0：对比栏是列表外拖入的图片（或从未开启），保持画布不动
+            compareIndex = -1
+            comparePicker.select(nil)
+            return
+        }
+        compareIndex = newCompareIndex
+        if newCompareIndex >= 0 {
+            comparePicker.selectItem(at: newCompareIndex)
+            // 按身份找回时右栏仍是同一张图，不重载以免闪烁；仅旧图消失、夹取到邻图时才刷新
+            let newURL = urls[newCompareIndex]
+            if previousCompareURL?.standardizedFileURL != newURL.standardizedFileURL {
+                showCompare(at: newCompareIndex)
+            }
+        } else {
+            comparePicker.select(nil)
+            // -1 只可能来自「原对比图在列表内 + 新列表为空」（oldIndex < 0 的外部对比走上面的 nil 分支保留画面）。
+            // 此时对比对象已随最后一张图删除，退出对比模式并收起右栏，避免画布与标题残留已删图片（GUI 实测确认）
+            if urls.isEmpty { teardownCompareForEmptyLibrary() }
+        }
+    }
+
+    /// 空库时的对比模式收尾：复位开关/下拉/标题并隐藏右栏；下次开启对比时按新图库重新初始化
+    private func teardownCompareForEmptyLibrary() {
+        compareOn = false
         compareIndex = -1
+        compareToggle.state = .off
+        comparePicker.select(nil)
+        comparePicker.isHidden = true
+        compareLabel.stringValue = ""
+        viewDidLayout()
     }
 
     private func removeFromList(url: URL, hint: String) {
         guard let index = urls.firstIndex(of: url) else { return }
         let before = urls.count
-        galleryGeneration &+= 1
+        galleryGeneration.bump()
         loadToken = UUID()
         urls.remove(at: index)
         reloadLists()
@@ -2632,24 +2701,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let bundleID = Bundle.main.bundleIdentifier
         let types = Self.documentTypes
         Task { @MainActor in
-            var refused: [String] = []
             for type in types {
-                do {
-                    try await NSWorkspace.shared.setDefaultApplication(at: appURL, toOpen: type)
-                } catch {
-                    refused.append(type.identifier)
-                }
+                // 单个类型设置失败不中断；macOS 还可能静默拒绝（不 throw 但不生效），
+                // 因此最终结果一律以下方读回的 handler 为准（N4）
+                try? await NSWorkspace.shared.setDefaultApplication(at: appURL, toOpen: type)
             }
-            // 以实际读回的 handler 为准，不以 API 返回值为准
+            // 以实际读回的 handler 为准，不以 API 返回值/抛错为准
             let applied = types.filter {
                 LSCopyDefaultRoleHandlerForContentType($0.identifier as CFString, LSRolesMask.all)?
                     .takeRetainedValue() as String? == bundleID
             }
-            self.reportDefaultViewerResult(applied: applied, refused: refused, total: types.count)
+            self.reportDefaultViewerResult(applied: applied, total: types.count)
         }
     }
 
-    private func reportDefaultViewerResult(applied: [UTType], refused: [String], total: Int) {
+    private func reportDefaultViewerResult(applied: [UTType], total: Int) {
+        let appliedIDs = Set(applied.map { $0.identifier })
         let names = applied.compactMap { $0.preferredFilenameExtension?.uppercased() }
         let alert = NSAlert()
         if applied.count == total {
@@ -2658,7 +2725,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             alert.alertStyle = .informational
         } else {
             alert.messageText = "系统没有接受全部修改"
-            let missing = Self.documentTypes.filter { refused.contains($0.identifier) }
+            // 缺失明细与标题分支用同一套读回判据，不会再出现「未生效：无」却判失败的矛盾（N4）
+            let missingIDs = missingDefaultTypeIDs(
+                allIDs: Self.documentTypes.map { $0.identifier }, appliedIDs: appliedIDs)
+            let missing = Self.documentTypes
+                .filter { missingIDs.contains($0.identifier) }
                 .compactMap { $0.preferredFilenameExtension?.uppercased() }
             alert.informativeText = """
             已生效：\(names.isEmpty ? "无" : names.joined(separator: "、"))
